@@ -43,6 +43,7 @@ class OpdsServerStore : public PersistableStore<OpdsServerStore> {
 
   OpdsServerStore() = default;
   bool migrateFromSettings();
+  bool seedDefaultCatalogs();
 
   friend class PersistableStore<OpdsServerStore>;
 

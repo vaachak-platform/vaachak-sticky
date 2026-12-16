@@ -132,7 +132,26 @@ bool OpdsServerStore::loadFromFile() {
     return true;
   }
 
-  return false;
+  return seedDefaultCatalogs();
+}
+
+bool OpdsServerStore::seedDefaultCatalogs() {
+  // Vaachak: first boot with no opds.json gets two free public-domain
+  // catalogs. Deleting them later writes an empty list, so they stay gone.
+  servers.clear();
+  servers.reserve(2);
+  OpdsServer gutenberg;
+  gutenberg.name = "Project Gutenberg";
+  gutenberg.url = "https://www.gutenberg.org/ebooks.opds/";
+  servers.push_back(std::move(gutenberg));
+  OpdsServer standard;
+  standard.name = "Standard Ebooks";
+  standard.url = "https://standardebooks.org/feeds/atom/new-releases";
+  servers.push_back(std::move(standard));
+  LOG_DBG("OPS", "Seeding built-in catalogs");
+  if (saveToFile()) return true;
+  LOG_ERR("OPS", "Could not save built-in catalogs");
+  return true;  // keep them in memory for this session
 }
 
 void OpdsServerStore::ensureLoaded() const {
