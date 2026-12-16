@@ -20,23 +20,6 @@ struct Sprite1Bit {
   const uint8_t* data;
 };
 
-// 16x12 Signature Bow (quest badge, menu dividers, status bar)
-static const uint8_t kBow16x12Data[] PROGMEM = {
-  0x00, 0x00, // ................
-  0x38, 0x1C, // ..###......###..
-  0x7C, 0x3E, // .#####....#####.
-  0xFE, 0x7F, // #######..#######
-  0xFF, 0xFF, // ################
-  0xDF, 0xFB, // ##.##########.##
-  0xDF, 0xFB, // ##.##########.##
-  0xFF, 0xFF, // ################
-  0xFE, 0x7F, // #######..#######
-  0x7C, 0x3E, // .#####....#####.
-  0x38, 0x1C, // ..###......###..
-  0x00, 0x00  // ................
-};
-static constexpr Sprite1Bit kSpriteBow = {16, 12, kBow16x12Data};
-
 // 12x12 Pixel Star (2 bytes per row, upper 12 bits used)
 static const uint8_t kStar12x12Data[] PROGMEM = {
   0x04, 0x00, // .....#......

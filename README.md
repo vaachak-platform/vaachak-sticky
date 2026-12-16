@@ -1,8 +1,8 @@
-# HelloStickyOS
+# Vaachak for the reTerminal Sticky
 
-HelloStickyOS is a reading, study, and play firmware for the Seeed Studio reTerminal Sticky. It gives a sixth grader six places to go from Home without an open web browser or social feed. A parent can set daily study goals and quiet hours from a PIN-protected setup screen.
+Vaachak (वाचक) for the Sticky is a reading, study, and play firmware for the Seeed Studio reTerminal Sticky, and part of the [Vaachak platform](https://github.com/vaachak-platform) alongside [Vaachak OS](https://github.com/vaachak-platform/vaachak-os) for the Xteink X4. It gives a reader six places to go from Home without an open web browser or social feed. A parent can set daily study goals and quiet hours from a PIN-protected setup screen.
 
-Download [HelloStickyOS v1.0.0](https://github.com/aimindseye/hellostickyos/releases/tag/v1.0.0) for the Seeed Studio reTerminal Sticky.
+It is built on HelloStickyOS, which comes from the CrossPoint Reader, CrossPlay and CrossNext line of firmware. See [Credits](CREDITS.md).
 
 | From Home | What you can do |
 | --- | --- |
@@ -24,9 +24,9 @@ Download [HelloStickyOS v1.0.0](https://github.com/aimindseye/hellostickyos/rele
 
 ## Source layout
 
-HelloStickyOS features live primarily in `src/hellosticky/`. The launcher, Reader, study apps, PET Room, and shelf also use shared application code in `src/`. The vendored SDK, shared libraries, and build tools are in `freeink-sdk/`, `lib/`, `scripts/`, and `scripts_local/`.
+Vaachak's Sticky features live primarily in `src/hellosticky/`. The launcher, Reader, study apps, PET Room, and shelf also use shared application code in `src/`. The vendored SDK, shared libraries, and build tools are in `freeink-sdk/`, `lib/`, `scripts/`, and `scripts_local/`.
 
-The [documentation index](docs/README.md) links to the HelloStickyOS guides and the inherited engineering reference.
+The [documentation index](docs/README.md) links to the guides and the inherited engineering reference.
 
 ## License
 

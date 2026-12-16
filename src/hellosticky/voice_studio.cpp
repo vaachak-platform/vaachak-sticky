@@ -83,7 +83,7 @@ class VoiceStudio final : public Activity {
     std::snprintf(elapsed, sizeof(elapsed), "Recording %d:%02d", displayedSeconds / 60, displayedSeconds % 60);
     renderer.drawCenteredText(paper::labelFont, h / 2 - 74, recording ? elapsed : status, true, EpdFontFamily::BOLD);
     hellosticky::bento::drawRoundRect(renderer, button.x, button.y, button.w, button.h, 14, 3, true);
-    hellosticky::bento::drawMiniBow(renderer, button.x + button.w / 2, button.y);
+    hellosticky::bento::drawMiniBadge(renderer, button.x + button.w / 2, button.y);
     const int lh = renderer.getLineHeight(UI_12_FONT_ID);
     renderer.drawCenteredText(UI_12_FONT_ID, button.y + (button.h - lh) / 2,
                               recording ? (pushToTalk ? "Release OK to save" : "Stop and save")

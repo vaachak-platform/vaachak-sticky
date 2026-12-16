@@ -42,8 +42,8 @@ inline void drawBodyFrame(GfxRenderer& renderer, int top) {
   bento::drawRoundRect(renderer, x, top, w, h, 14, 2, true);
   bento::drawRoundRect(renderer, x + 5, top + 5, w - 10, h - 10, 11, 1, true);
   for (const int cx : {x + 14, x + w - 15}) {
-    bento::drawMiniBow(renderer, cx, top + 12);
-    bento::drawMiniBow(renderer, cx, top + h - 12);
+    bento::drawMiniBadge(renderer, cx, top + 12);
+    bento::drawMiniBadge(renderer, cx, top + h - 12);
   }
 }
 
@@ -58,10 +58,10 @@ inline void drawSleepBentoFrame(GfxRenderer& renderer) {
   const int fh = h - fy * 2;
   bento::drawRoundRect(renderer, fx, fy, fw, fh, 14, 2, true);
   bento::drawRoundRect(renderer, fx + 5, fy + 5, fw - 10, fh - 10, 11, 1, true);
-  bento::drawMiniBow(renderer, fx + 14, fy + 12);
-  bento::drawMiniBow(renderer, fx + fw - 15, fy + 12);
-  bento::drawMiniBow(renderer, fx + 14, fy + fh - 14);
-  bento::drawMiniBow(renderer, fx + fw - 15, fy + fh - 14);
+  bento::drawMiniBadge(renderer, fx + 14, fy + 12);
+  bento::drawMiniBadge(renderer, fx + fw - 15, fy + 12);
+  bento::drawMiniBadge(renderer, fx + 14, fy + fh - 14);
+  bento::drawMiniBadge(renderer, fx + fw - 15, fy + fh - 14);
 }
 
 inline void drawStandbyClock(GfxRenderer& renderer) {

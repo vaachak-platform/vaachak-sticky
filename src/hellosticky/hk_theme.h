@@ -62,33 +62,4 @@ inline void drawStationeryFrame(PixelFn&& setPixel, int w = 800, int h = 480) {
   drawSprite(setPixel, w - 34, h - 34, kSpriteMilk, 1, true);
 }
 
-// Menu divider with centered pixel bow
-template <typename PixelFn>
-inline void drawBowDivider(PixelFn&& setPixel, int x, int y, int width) {
-  const int mid = x + width / 2;
-  for (int i = x; i < mid - 14; ++i) setPixel(i, y, true);
-  for (int i = mid + 14; i < x + width; ++i) setPixel(i, y, true);
-  drawSprite(setPixel, mid - 8, y - 6, kSpriteBow, 1, true);
-}
-
-// Cat-ear silhouette + left-ear bow framing the Standby Desk Clock box
-template <typename PixelFn>
-inline void drawCatEarClockFrame(PixelFn&& setPixel, int x, int y, int w, int h) {
-  drawRoundedRect(setPixel, x, y, w, h, 24, true);
-  drawRoundedRect(setPixel, x + 3, y + 3, w - 6, h - 6, 21, true);
-  // Left & right triangular cat ears above top edge
-  auto drawEar = [&](int baseX, int dir) {
-    for (int i = 0; i < 36; ++i) {
-      setPixel(baseX + dir * i, y - i, true);
-      setPixel(baseX + dir * i + 1, y - i, true);
-      setPixel(baseX + dir * (36 + i), y - 36 + i, true);
-      setPixel(baseX + dir * (36 + i) + 1, y - 36 + i, true);
-    }
-  };
-  drawEar(x + 36, 1);
-  drawEar(x + w - 36, -1);
-  // 2x scaled Bow perched on the left ear
-  drawSprite(setPixel, x + 30, y - 22, kSpriteBow, 2, true);
-}
-
 }  // namespace hellosticky
