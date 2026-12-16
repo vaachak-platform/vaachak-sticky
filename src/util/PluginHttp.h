@@ -8,16 +8,13 @@
 #include <utility>
 #include <vector>
 
+#include "PluginHttpPolicy.h"
+
 namespace freeink {
 class SecureHttpClient;
 }
 
-// Shared primitives of the SD-plugin declarative HTTP vocabulary, split out of
-// PluginCatalogActivity so non-UI consumers (the plugin event drain) can run
-// manifest-declared requests without the catalog screen. Substitution variable
-// sets stay with the callers — each context ({page}/{query} vs {event.*})
-// builds its own — while template mechanics, token/config storage, and the
-// bounded transport live here.
+// Shared template, token/config storage, and bounded HTTP helpers for plugins.
 namespace pluginhttp {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
@@ -53,9 +50,7 @@ void readRequest(JsonVariantConst node, const char* defaultMethod, RequestSpec& 
 // Percent-encodes a query value ('/' included).
 std::string urlEncodeQuery(const std::string& s);
 
-// Percent-encodes the bytes an HTTP request line cannot carry (controls,
-// space, non-ASCII) and keeps the rest, including existing %XX escapes, so a
-// template filled with raw text (e.g. "{title}") still forms a valid URL.
+// Escape spaces, controls and UTF-8 bytes while retaining URL delimiters and existing escapes.
 std::string escapeUrl(const std::string& url);
 
 // --- token / config files ---
@@ -76,6 +71,8 @@ bool saveTokenToFile(const std::string& file, const std::string& path, const std
 // Loads a flat JSON config file into {cfg.KEY} pairs. Missing file = empty.
 void loadConfigFile(const std::string& file, Headers& out);
 
+bool validHeaders(const Headers& headers);
+
 // --- bounded transport ---
 // `session` is an optional caller-owned TLS session reused across requests
 // (repeated handshakes permanently fragment the heap); pass nullptr to use a
@@ -87,16 +84,19 @@ void loadConfigFile(const std::string& file, Headers& out);
 // duplicates kept. shouldAbort (optional) is polled in every wait loop.
 int request(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
             const std::string& body, const Headers& headers, String& out, size_t maxResponse,
-            Headers* responseHeaders = nullptr, const std::function<bool()>& shouldAbort = nullptr);
+            Headers* responseHeaders = nullptr, const std::function<bool()>& shouldAbort = nullptr,
+            uint32_t timeoutMs = 30000);
 
 // Same request, body streamed to a file on SD instead of DRAM.
 int requestToFile(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
-                  const std::string& body, const Headers& headers, const char* destPath, size_t maxResponse);
+                  const std::string& body, const Headers& headers, const char* destPath, size_t maxResponse,
+                  const std::function<bool()>& shouldAbort = nullptr, uint32_t timeoutMs = 30000);
 
 // Password-grant token mint: runs the (already-substituted) auth request and
 // extracts the token at `tokenPath` from a 2xx JSON response.
 bool mintPasswordToken(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
                        const std::string& body, const Headers& headers, const std::string& tokenPath,
-                       std::string& outToken);
+                       std::string& outToken, const std::function<bool()>& shouldAbort = nullptr,
+                       uint32_t timeoutMs = 30000);
 
 }  // namespace pluginhttp

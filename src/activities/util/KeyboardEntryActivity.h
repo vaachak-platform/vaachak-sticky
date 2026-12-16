@@ -1,16 +1,12 @@
 #pragma once
 #include <FreeInkUIGfxRenderer.h>
 #include <GfxRenderer.h>
-#include <PaintClock.h>
 
 #include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
 
-#include "../../apps_local/ui/KeyboardAlternates.h"
-#include "LanguageKeyboard.h"
-#include "PinyinInput.h"
 #include "activities/Activity.h"
 #include "util/ButtonNavigator.h"
 
@@ -22,62 +18,69 @@ enum class InputType { Text, Password, Url };
 // editing, and the URL snippet layouts.
 class KeyboardEntryActivity : public Activity {
  public:
+  bool usesMenuButtonOrientation() const override { return false; }
   explicit KeyboardEntryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                  std::string title = "Enter Text", std::string initialText = "",
-                                 const size_t maxLength = 0, InputType inputType = InputType::Text)
+                                 const size_t maxLength = 0, InputType inputType = InputType::Text,
+                                 const size_t minLength = 0)
       : Activity("KeyboardEntry", renderer, mappedInput),
         title(std::move(title)),
         text(std::move(initialText)),
         maxLength(maxLength),
-        inputType(inputType) {}
+        inputType(inputType),
+        minLength(minLength) {}
 
   void onEnter() override;
-  void setCenteredText(bool centered) { centerInputText = centered; }
-  void setPasswordVisible(bool visible) { passwordVisible = inputType == InputType::Password && visible; }
   void onExit() override;
   void loop() override;
-  bool drawsOwnStationeryFrame() const override;
   void render(RenderLock&&) override;
   bool preventAutoSleep() override { return true; }
+  uint8_t inputPollDelayMs() const override { return mappedInput.hasTouchHardware() ? 2 : 10; }
 
  private:
+#ifdef SIMULATOR
+  friend struct ScreenCalibrationSmokeTest;
+#endif
   std::string title;
   std::string text;
   size_t maxLength;
   InputType inputType;
+  size_t minLength;
   bool passwordVisible = false;
+  // Fixed UI font metric, captured before input starts. Querying the renderer
+  // during hit testing can wait for an entire e-ink refresh on TTF builds.
+  int inputLineHeight = 0;
 
   ButtonNavigator buttonNavigator;
 
   // Keyboard layers. The letter/symbol layers come from the SDK's builtin
-  // layouts (with separate number and symbol pages); the URL layers are
+  // layouts (with the always-visible number row); the URL layers are
   // app-defined tables in the .cpp.
   freeink::ui::KeyboardLayoutId layoutId = freeink::ui::KeyboardLayoutId::QwertyEn;
-  Language layoutLanguage = Language::EN;
-  uint64_t cardLayouts = 0;
-  // Asks the SDK for a layout variant with the language key. Only the Latin
-  // layouts honour it; the Cyrillic, Hebrew and Arabic tables carry the key
-  // either way.
-  // Resolved once in onEnter(): the set cannot change while a keyboard is on
-  // screen, and currentLayout() runs on every loop pass.
   bool showLangKey = false;
-  bool centerInputText = false;
-  LanguageKeyboard languageKeyboard;
-  bool useLanguageKeyboard = false;
-  PinyinInput pinyin;
   bool shifted = false;
   bool symbols = false;
   bool urlPanel = false;  // URL snippet panel replaces the letter layer
 
-  // Key hit rects registered by the keyboard component during render(); loop()
-  // routes touch snapshots against them. Eighty bounded entries cover the
-  // six-row Kana/Thai layouts and the Chinese candidate band without growth.
-  freeink::ui::InteractionBuffer<80> interactions;
+  // Key hit rects registered by the keyboard component during render();
+  // loop() routes touch snapshots against them. Cyrillic's wider rows register
+  // 48 keys, so 56 retains headroom for the double-buffered interaction table.
+  freeink::ui::InteractionBuffer<56> interactions;
+#if CROSSINK_APP_CAP_TOUCH
+  // Render-only state prevents live contact changes from altering a frame's
+  // feedback. Fixed storage is reused for the lifetime of this activity.
+  freeink::ui::InteractionBuffer<56> paintInteractions;
+  std::atomic<uint32_t> pendingFeedback{0};
+  uint16_t feedbackSequence = 0;  // Main task only; distinguishes repeated keys.
+  void showTouchFeedback(int16_t value);
+#endif
 
   // GPIO selection over the current layout grid (row/col in layout terms;
   // the bottom action row is just the last row).
   int selRow = 0;
   int selCol = 0;
+  // Touch entry has no persistent key highlight; button navigation reveals it.
+  std::atomic<bool> buttonSelectionVisible{false};
 
   bool confirmHeld = false;
   bool confirmLongHandled = false;
@@ -97,48 +100,23 @@ class KeyboardEntryActivity : public Activity {
   // Tap/hold routing (threshold long-press, release swallow, slide re-arm)
   // lives in the SDK; loop() feeds it the level-triggered touch state.
   freeink::ui::TouchHoldRouter touchRouter;
-  keyboardview::Alternates alternates;
 
   // loop() runs on the main task while render() rebuilds the interaction
-  // table on the render task; render() opts `interactions` into the SDK's
-  // double-buffered publish cycle (beginPublishCycle()/publish()) so
-  // TouchHoldRouter's routePublished()-based reads in loop() always see a
-  // complete, previously-published table, never one mid-rebuild — no taps
-  // dropped for that reason anymore. interactionsReady itself gates only
-  // before the very first publish (nothing registered yet). Do not clear it
-  // for later renders: the point of retaining the published generation is
-  // that loop() can keep routing a release while the next frame is built.
-  // atomic (not volatile) so the flag also orders the first table publication
-  // on dual-core targets.
+  // table on the render task. This is only the first-published-table gate;
+  // later renders publish into the SDK's double buffer without clearing it,
+  // so the previous complete table remains routable during a rebuild. Atomic
+  // release/acquire ordering pairs the first publish with the main task.
   std::atomic<bool> interactionsReady{false};
-
-  // interactionsReady opens when the table is PUBLISHED; the panel does not
-  // show it until displayBuffer() returns, 0.3-2s later. For that whole window
-  // the screen under the user's finger is still whatever pushed this activity
-  // -- a settings list, a Wi-Fi picker -- and a tap where one of ITS rows was
-  // lands on a key. This latch keeps touch shut until the first paint.
-  //
-  // Armed on screen ENTRY only, and revealed() latches, so no later render
-  // re-arms it. That is deliberate and is the difference between this and the
-  // digest gate the toybox screens use (paintclock::RevealedInteractions).
-  // Digesting this table would gate every LAYER change, and shift swaps the
-  // whole layout -- builtinKeyboardLayout(layoutId, shifted, ...) returns a
-  // different table with different key VALUES per layer, and shift
-  // auto-releases after one character. Every capital letter would therefore be
-  // followed by a full refresh of dead keyboard, which is the frozen-device
-  // failure this mechanism exists to avoid. A layer change is also the benign
-  // half of the problem: it is caused by the user's own released tap, so the
-  // next tap is a deliberate new contact, not a stationary finger being
-  // betrayed by a change it did not cause.
-  paintclock::RevealGate revealGate;
 
   int delPressCount = 0;
   bool hintVisible = false;
   unsigned long hintShowTime = 0;
 
+  enum class InputFieldTouchTarget { None, Cursor, PasswordToggle };
+
   void onComplete(std::string text);
   void onCancel();
-  bool cursorPositionFromPoint(int x, int y, size_t& position) const;
+  InputFieldTouchTarget inputFieldTouchTargetFromPoint(int x, int y, size_t& position) const;
   std::string displayTextForCurrentState() const;
   // Advance of s[start, end) measured in place by temporarily null-terminating
   // at `end` — avoids a substr temporary per measurement.
@@ -162,15 +140,12 @@ class KeyboardEntryActivity : public Activity {
   bool clearAllOrAltOnSelected();
 
   void insertUtf8(const char* out);
-  bool commitPinyin(unsigned choice = 0);
   bool backspaceUtf8();
   static size_t utf8Prev(const std::string& s, size_t pos);
   static size_t utf8Next(const std::string& s, size_t pos);
 
   freeink::ui::Rect keyboardRect() const;
-  int inputFieldTop() const;
-  int inputFieldLines() const;
-  int inputWindowStart(std::string& displayText, int width) const;
+  int textFieldMargin() const;
 
   static constexpr uint16_t LONG_PRESS_MS = 500;
   static constexpr uint16_t DEL_LONG_PRESS_MS = 1500;

@@ -8,3 +8,6 @@
 // use derives its own value so none reveals another. False when NVS is
 // unavailable: an unstable secret is worse than none.
 bool deviceSecret(uint8_t (&out)[32]);
+
+#include <cstddef>
+bool secureRandomBytes(uint8_t* out, size_t length);

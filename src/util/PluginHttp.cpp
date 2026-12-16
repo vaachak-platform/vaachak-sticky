@@ -1,8 +1,10 @@
 #include "PluginHttp.h"
 
+#include <FilePublication.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <SecureHttpClient.h>
+#include <TransferWriteCheckpoint.h>
 
 #include <algorithm>
 #include <cctype>
@@ -12,27 +14,43 @@
 
 #include "network/ProtectedPaths.h"
 #include "network/WifiPowerSaveGuard.h"
+#include "util/TaskWatchdog.h"
 
 namespace {
 constexpr size_t MAX_TOKEN_FILE_SIZE = 2 * 1024;
 
 // Resolves the caller's reused TLS session (or `tmp`) into a configured,
-// connected client, or nullptr if begin() or the connection failed.
+// connected client, or nullptr if initialization or the connection failed.
 freeink::SecureHttpClient* openClient(freeink::SecureHttpClient* session, freeink::SecureHttpClient& tmp,
-                                      const std::string& url, const pluginhttp::Headers& headers) {
+                                      const std::string& url, const pluginhttp::Headers& headers, uint32_t timeoutMs,
+                                      const std::function<bool()>& shouldAbort) {
   freeink::SecureHttpClient& http = session ? *session : tmp;
-  http.setUserAgent("CrossNext");
+  if (!pluginhttp::validHeaders(headers)) return nullptr;
+  http.setUserAgent("Vaachak");
   // Same trust posture as every other SecureNet consumer: no CA bundle ships
   // with the transport, so verification is skipped; traffic stays encrypted.
   http.setInsecure();
-  http.setTimeout(30000);
-  if (!http.begin(pluginhttp::escapeUrl(url))) return nullptr;
+  http.setTimeout(timeoutMs);
+  if (!http.begin(url) || !http.connect(shouldAbort)) {
+    LOG_ERR("PHTP", "Plugin connection failed");
+    return nullptr;
+  }
+  // Copy headers only after TLS setup has released its temporary allocations.
   for (const auto& h : headers) http.addHeader(h.first, h.second);
   return &http;
 }
 }  // namespace
 
 namespace pluginhttp {
+bool validHeaders(const Headers& headers) {
+  if (headers.size() > 16) return false;
+  size_t bytes = 0;
+  for (const auto& header : headers) {
+    bytes += header.first.size() + header.second.size();
+    if (!validHeader(header.first, header.second) || bytes > 4096) return false;
+  }
+  return true;
+}
 
 // True when a dotted-path segment addresses an array index.
 static bool segIsIndex(const std::string& seg) { return !seg.empty() && isdigit(static_cast<unsigned char>(seg[0])); }
@@ -152,6 +170,7 @@ bool loadTokenFromFile(const std::string& file, const std::string& path, std::st
   out.clear();
   if (file.empty()) return true;  // token-less plugin
   if (!allowedFile(file)) return false;
+  if (!FilePublication::recover()) return false;
   std::string raw;
   if (!Storage.readFileToString("PHTP", file, MAX_TOKEN_FILE_SIZE, raw)) return false;
   JsonDocument doc;
@@ -164,36 +183,29 @@ bool saveTokenToFile(const std::string& file, const std::string& path, const std
   if (file.empty()) return false;
   if (!allowedFile(file)) return false;
   JsonDocument doc;
-  std::string raw;
-  if (Storage.readFileToString("PHTP", file, MAX_TOKEN_FILE_SIZE, raw)) {
-    deserializeJson(doc, raw);
-  }
   // Build the nesting the read path expects (numeric segments unsupported).
   std::vector<std::string> segs;
   splitPath(path, segs);
   if (segs.empty()) return false;
-  JsonVariant node = doc.as<JsonVariant>();
-  if (!node.is<JsonObject>()) node = doc.to<JsonObject>();
-  for (size_t i = 0; i + 1 < segs.size(); i++) {
-    if (!node[segs[i]].is<JsonObject>()) {
-      node = node[segs[i]].to<JsonObject>();
-    } else {
-      node = node[segs[i]];
-    }
-  }
+  JsonVariant node = doc.to<JsonObject>();
+  for (size_t i = 0; i + 1 < segs.size(); i++) node = node[segs[i]].to<JsonObject>();
   node[segs.back()] = value;
+  if (doc.overflowed() || measureJson(doc) > MAX_TOKEN_FILE_SIZE) {
+    LOG_ERR("PHTP", "Token document exceeds the readable size limit");
+    return false;
+  }
   std::string out;
   serializeJson(doc, out);
+  if (!FilePublication::recover()) return false;
+  std::string partial;
+  if (!FilePublication::stagePath(file, "plugin-token", partial)) return false;
   HalFile f;
-  if (!Storage.openFileForWrite("PHTP", file, f)) return false;
-  const size_t written = f.write(out.data(), out.size());
-  f.flush();
-  if (written != out.size()) {
-    // A short write (SD full, I/O fault) must not persist a truncated token:
-    // the writer would report success, then every later load fails.
-    LOG_ERR("PHTP", "short token write (%u of %u)", static_cast<unsigned>(written), static_cast<unsigned>(out.size()));
-    if (f.isOpen()) f.close();
-    Storage.remove(file.c_str());
+  if (!Storage.openFileForWrite("PHTP", partial, f)) return false;
+  const bool written = f.write(out.data(), out.size()) == out.size();
+  const bool closed = f.close();
+  if (!written || !closed || !FilePublication::publish(partial.c_str(), file.c_str())) {
+    LOG_ERR("PHTP", "Token write failed: %s", file.c_str());
+    Storage.remove(partial.c_str());
     return false;
   }
   return true;
@@ -216,10 +228,25 @@ void loadConfigFile(const std::string& file, Headers& out) {
 
 int request(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
             const std::string& body, const Headers& headers, String& out, const size_t maxResponse,
-            Headers* responseHeaders, const std::function<bool()>& shouldAbort) {
+            Headers* responseHeaders, const std::function<bool()>& shouldAbort, uint32_t timeoutMs) {
+  // Bound the input before encoding, and validate the actual outgoing URL.
+  if (url.size() > 2048) {
+    LOG_ERR("PHTP", "Plugin URL exceeds request limit");
+    return -1;
+  }
+  const std::string escapedUrl = escapeUrl(url);
+  if (!validRequest(escapedUrl, method) || !validHeaders(headers)) {
+    LOG_ERR("PHTP", "Invalid plugin request");
+    return -1;
+  }
+  const uint32_t started = millis();
+  const auto abort = [&] {
+    resetTaskWatchdogIfSubscribed();
+    return static_cast<uint32_t>(millis() - started) >= 60000 || (shouldAbort && shouldAbort());
+  };
   WifiPowerSaveGuard psGuard;
   freeink::SecureHttpClient tmp;
-  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers);
+  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, escapedUrl, headers, timeoutMs, abort);
   if (!httpPtr) return -1;
   freeink::SecureHttpClient& http = *httpPtr;
 
@@ -242,7 +269,7 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
         }
         return true;
       },
-      shouldAbort);
+      abort);
   if (responseHeaders) *responseHeaders = http.getHeaders();
   // Error statuses still return their body: OAuth device-code polling carries
   // its state ("authorization_pending") in 4xx response bodies.
@@ -255,10 +282,26 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
 }
 
 int requestToFile(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
-                  const std::string& body, const Headers& headers, const char* destPath, const size_t maxResponse) {
+                  const std::string& body, const Headers& headers, const char* destPath, const size_t maxResponse,
+                  const std::function<bool()>& shouldAbort, uint32_t timeoutMs) {
+  // Bound the input before encoding, and validate the actual outgoing URL.
+  if (url.size() > 2048) {
+    LOG_ERR("PHTP", "Plugin URL exceeds request limit");
+    return -1;
+  }
+  const std::string escapedUrl = escapeUrl(url);
+  if (!validRequest(escapedUrl, method) || !validHeaders(headers)) {
+    LOG_ERR("PHTP", "Invalid plugin request");
+    return -1;
+  }
+  const uint32_t started = millis();
+  const auto abort = [&] {
+    resetTaskWatchdogIfSubscribed();
+    return static_cast<uint32_t>(millis() - started) >= 60000 || (shouldAbort && shouldAbort());
+  };
   WifiPowerSaveGuard psGuard;
   freeink::SecureHttpClient tmp;
-  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers);
+  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, escapedUrl, headers, timeoutMs, abort);
   if (!httpPtr) return -1;
   freeink::SecureHttpClient& http = *httpPtr;
 
@@ -268,21 +311,23 @@ int requestToFile(freeink::SecureHttpClient* session, const std::string& url, co
   {
     HalFile file;
     if (!Storage.openFileForWrite("PHTP", destPath, file)) return -1;
-    status = http.sendRequest(method.c_str(), reinterpret_cast<const uint8_t*>(body.data()), body.size(),
-                              [&](const uint8_t* data, size_t len) {
-                                if (written + len > maxResponse) {
-                                  writeOk = false;
-                                  return false;
-                                }
-                                if (file.write(data, len) != len) {
-                                  writeOk = false;
-                                  return false;
-                                }
-                                written += len;
-                                return true;
-                              });
-    file.flush();
-    // file closed at scope exit, before any Storage.remove of destPath
+    status = http.sendRequest(
+        method.c_str(), reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+        [&](const uint8_t* data, size_t len) {
+          if (len > maxResponse - written) {
+            writeOk = false;
+            return false;
+          }
+          if (!FsHelpers::writeAndCheckpoint(file, data, len)) {
+            writeOk = false;
+            return false;
+          }
+          written += len;
+          return true;
+        },
+        abort);
+    writeOk = file.close() && writeOk;
+    // Closed before publishing or removing the destination.
   }
   if (!writeOk || status < 0 || !http.responseComplete()) {
     LOG_ERR("PHTP", "API request (to file) failed: status=%d writeOk=%d complete=%d %s", status, writeOk,
@@ -295,10 +340,11 @@ int requestToFile(freeink::SecureHttpClient* session, const std::string& url, co
 
 bool mintPasswordToken(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
                        const std::string& body, const Headers& headers, const std::string& tokenPath,
-                       std::string& outToken) {
+                       std::string& outToken, const std::function<bool()>& shouldAbort, uint32_t timeoutMs) {
   String response;
   constexpr size_t MAX_AUTH_RESPONSE = 8 * 1024;
-  const int status = request(session, url, method, body, headers, response, MAX_AUTH_RESPONSE);
+  const int status =
+      request(session, url, method, body, headers, response, MAX_AUTH_RESPONSE, nullptr, shouldAbort, timeoutMs);
   if (status < 200 || status >= 300) return false;
   JsonDocument doc;
   if (deserializeJson(doc, response) != DeserializationError::Ok) return false;

@@ -1,13 +1,10 @@
 #pragma once
 
-#include <Arduino.h>
 #include <HalStorage.h>
 #include <Logging.h>
 
 #include <cstdint>
 #include <cstring>
-
-#include "GifImageLayout.h"
 
 struct GifBasicInfo {
   uint16_t canvasWidth{0};
@@ -20,36 +17,28 @@ struct GifBasicInfo {
 };
 
 namespace GifCommon {
-constexpr uint32_t MAX_HEADER_BYTES = 256 * 1024;
 
 inline uint16_t readLe16(const uint8_t* data) {
   return static_cast<uint16_t>(data[0]) | (static_cast<uint16_t>(data[1]) << 8);
 }
 
-inline bool skipSubBlocks(HalFile& file) {
+inline bool skipSubBlocks(FsFile& file) {
   uint8_t blockLen = 0;
-  uint16_t blocks = 0;
   while (true) {
-    if (file.position() >= MAX_HEADER_BYTES) return false;
-    if (++blocks % 128 == 0) vTaskDelay(1);
     if (file.read(&blockLen, 1) != 1) {
       LOG_ERR("GIF", "Failed to read GIF sub-block length");
       return false;
     }
     if (blockLen == 0) return true;
-    if (file.position() + blockLen > MAX_HEADER_BYTES || !file.seekCur(blockLen)) {
+    if (!file.seekCur(blockLen)) {
       LOG_ERR("GIF", "Failed to skip GIF sub-block (%u bytes)", blockLen);
       return false;
     }
   }
 }
 
-inline bool readBasicInfo(HalFile& file, GifBasicInfo& info) {
+inline bool readBasicInfo(FsFile& file, GifBasicInfo& info) {
   info = {};
-  if (file.size() > MAX_FILE_BYTES) {
-    LOG_ERR("GIF", "Source exceeds byte limit");
-    return false;
-  }
   if (!file.seek(0)) {
     LOG_ERR("GIF", "Failed to seek to GIF header");
     return false;
@@ -81,14 +70,7 @@ inline bool readBasicInfo(HalFile& file, GifBasicInfo& info) {
     }
   }
 
-  uint16_t blocks = 0;
   while (true) {
-    if (file.position() >= MAX_HEADER_BYTES) {
-      LOG_ERR("GIF", "Header exceeds work limit");
-      file.seek(0);
-      return false;
-    }
-    if (++blocks % 128 == 0) vTaskDelay(1);
     uint8_t marker = 0;
     if (file.read(&marker, 1) != 1) {
       LOG_ERR("GIF", "Unexpected EOF before GIF image descriptor");
@@ -129,13 +111,6 @@ inline bool readBasicInfo(HalFile& file, GifBasicInfo& info) {
       info.frameWidth = readLe16(&descriptor[4]);
       info.frameHeight = readLe16(&descriptor[6]);
       info.interlaced = (descriptor[8] & 0x40) != 0;
-      if (!info.canvasWidth || !info.canvasHeight || !info.frameWidth || !info.frameHeight ||
-          uint32_t(info.frameX) + info.frameWidth > info.canvasWidth ||
-          uint32_t(info.frameY) + info.frameHeight > info.canvasHeight) {
-        LOG_ERR("GIF", "Invalid image rectangle");
-        file.seek(0);
-        return false;
-      }
       if ((descriptor[8] & 0x80) != 0) {
         const uint32_t paletteBytes = 3u << ((descriptor[8] & 0x07) + 1u);
         if (!file.seekCur(paletteBytes)) {

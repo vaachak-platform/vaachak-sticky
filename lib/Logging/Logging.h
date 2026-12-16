@@ -1,9 +1,9 @@
 #pragma once
 
 #include <Arduino.h>
-#include <HardwareSerial.h>
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-#include <HWCDC.h>
+#include <BoardConfig.h>
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SIMULATOR)
+#include <SerialTransport.h>
 #endif
 
 #include <string>
@@ -23,34 +23,22 @@ special formatting), use the underlying logSerial object directly:
     logSerial.printf("Special case: %d\n", value);
     logSerial.write(binaryData, length);
 
-The logSerial reference (defined below) points to the real Serial object and
-won't trigger deprecation warnings.
+The logSerial reference (defined below) points to the board's physical USB
+serial transport and won't trigger deprecation warnings.
 */
 
 #ifndef LOG_LEVEL
 #define LOG_LEVEL 0
 #endif
 
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-static HWCDC& logSerial = Serial;
-#define LOG_SERIAL_HAS_TX_TIMEOUT 1
-#else
-static HardwareSerial& logSerial = Serial;
-#define LOG_SERIAL_HAS_TX_TIMEOUT 0
-#endif
+static auto& logSerial = BoardConfig::serialTransport();
+#define LOG_SERIAL_HAS_TX_TIMEOUT FREEINK_SERIAL_HAS_TX_TIMEOUT
 
-// Log lines skipped because the serial transport had no room for them.
-//
-// They are DROPPED rather than waited on: this firmware sets the CDC tx
-// timeout to one millisecond, and a line that does not fit would otherwise
-// make the core wait, give up, and mark the cable disconnected -- wedging a
-// device for the sake of a log line. The line still reaches the RTC ring either
-// way, so /api/dev/log and /api/dev/crash are unaffected.
-//
-// The count is readable only through the dev serial bridge, which is compiled
-// out of release builds -- so on a shipped device the drops happen and nothing
-// counts them. Visible on the builds you debug with, invisible on the rest.
-uint32_t getDroppedLogLines();
+inline void serviceSerialTx() {
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SIMULATOR)
+  BoardConfig::serviceSerialTx();
+#endif
+}
 
 void logPrintf(const char* level, const char* origin, const char* format, ...);
 
@@ -80,6 +68,8 @@ void logPrintf(const char* level, const char* origin, const char* format, ...);
 
 std::string getLastLogs();
 void clearLastLogs();
+// Serial output continues while retained pre-crash logs are protected during startup.
+void pauseLogRetention(bool paused);
 // Validates the RTC log state (magic word + logHead range). Returns true if
 // corruption was detected (magic mismatch or logHead out of range), meaning
 // logMessages is untrusted garbage. Callers should call clearLastLogs() when

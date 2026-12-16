@@ -9,13 +9,13 @@
 using namespace today;
 
 static int checks = 0;
-#define CHECK(c)                                                  \
-  do {                                                            \
-    ++checks;                                                     \
-    if (!(c)) {                                                   \
+#define CHECK(c)                                                        \
+  do {                                                                  \
+    ++checks;                                                           \
+    if (!(c)) {                                                         \
       std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
-      return 1;                                                   \
-    }                                                             \
+      return 1;                                                         \
+    }                                                                   \
   } while (0)
 
 int main() {

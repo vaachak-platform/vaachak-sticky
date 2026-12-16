@@ -1,30 +1,39 @@
 #include "ClearCacheActivity.h"
 
-#include <Epub/css/CssParser.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
 
+#include <algorithm>
+
 #include "MappedInputManager.h"
-#include "apps_local/home/CoverSceneCache.h"
-#include "apps_local/ui/PixelMenuTheme.h"
+#include "components/TouchActionButtons.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
+
+namespace {
+
+TouchActionButtons::Layout touchActionLayout(const GfxRenderer& renderer) {
+  auto& theme = UITheme::getInstance();
+  const auto& metrics = theme.getMetrics();
+  const Rect screen = theme.getScreenSafeArea(renderer, true, false);
+  constexpr int buttonCount = 2;
+  const int totalHeight = TouchActionButtons::kDefaultHeight * buttonCount + TouchActionButtons::kDefaultGap;
+  const Rect container{screen.x + metrics.contentSidePadding,
+                       screen.y + screen.height - metrics.verticalSpacing - totalHeight,
+                       std::max(1, screen.width - metrics.contentSidePadding * 2), totalHeight};
+  return TouchActionButtons::vertical(container, buttonCount);
+}
+
+}  // namespace
 
 void ClearCacheActivity::onEnter() {
   Activity::onEnter();
 
   state = WARNING;
-  const char* options[] = {tr(STR_CANCEL), tr(STR_CLEAR_BUTTON)};
-  confirmPopup.show(tr(STR_CLEAR_READING_CACHE), options, 2, 0, [this](int idx) {
-    if (idx == 1) {
-      beginClear();
-    } else {
-      goBack();
-    }
-  });
   requestUpdate();
 }
 
@@ -37,24 +46,28 @@ void ClearCacheActivity::render(RenderLock&&) {
 
   renderer.clearScreen();
 
-  pixelui::drawHeader(renderer, tr(STR_CLEAR_READING_CACHE), I18N.getLanguage() != Language::EN);
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+  if (mappedInput.hasTouchHardware()) {
+    TouchHeaderBackButton::draw(renderer, header, tr(STR_CLEAR_READING_CACHE), false);
+  } else {
+    GUI.drawHeader(renderer, header, tr(STR_CLEAR_READING_CACHE));
+  }
 
   if (state == WARNING) {
-    static constexpr StrId warnings[] = {StrId::STR_CLEAR_CACHE_WARNING_1, StrId::STR_CLEAR_CACHE_WARNING_2,
-                                         StrId::STR_CLEAR_CACHE_WARNING_3, StrId::STR_CLEAR_CACHE_WARNING_4};
-    const int rowHeight = 2 * renderer.getLineHeight(UI_10_FONT_ID);
-    const int top = std::max(UITheme::getContentArea(renderer).y, (pageHeight - 4 * rowHeight - 24) / 2);
-    for (int row = 0; row < 4; ++row)
-      UITheme::drawCenteredWrappedText(renderer,
-                                       Rect{metrics.contentSidePadding, top + row * (rowHeight + 8),
-                                            pageWidth - 2 * metrics.contentSidePadding, rowHeight},
-                                       UI_10_FONT_ID, I18N.get(warnings[row]), 2, true,
-                                       row == 1 ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 - 60, tr(STR_CLEAR_CACHE_WARNING_1), true);
+    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 - 30, tr(STR_CLEAR_CACHE_WARNING_2), true,
+                              EpdFontFamily::BOLD);
+    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 10, tr(STR_CLEAR_CACHE_WARNING_3), true);
+    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 30, tr(STR_CLEAR_CACHE_WARNING_4), true);
 
-    if (confirmPopup.processRender(renderer, mappedInput)) return;
-
-    const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_CLEAR_BUTTON), "", "");
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    if (mappedInput.hasTouch()) {
+      const auto actions = touchActionLayout(renderer);
+      const char* labels[] = {tr(STR_CLEAR_BUTTON), tr(STR_CANCEL)};
+      TouchActionButtons::draw(renderer, actions, labels, 0, -1, UI_10_FONT_ID);
+    } else {
+      const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_CLEAR_BUTTON), "", "");
+      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    }
     renderer.displayBuffer();
     return;
   }
@@ -73,7 +86,7 @@ void ClearCacheActivity::render(RenderLock&&) {
     }
     renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 10, resultText.c_str());
 
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
+    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
     renderer.displayBuffer();
     return;
@@ -82,35 +95,16 @@ void ClearCacheActivity::render(RenderLock&&) {
   if (state == FAILED) {
     renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 - 20, tr(STR_CLEAR_CACHE_FAILED), true,
                               EpdFontFamily::BOLD);
-    UITheme::drawCenteredWrappedText(
-        renderer,
-        Rect{metrics.contentSidePadding, pageHeight / 2 + 10, pageWidth - 2 * metrics.contentSidePadding,
-             3 * renderer.getLineHeight(UI_10_FONT_ID)},
-        UI_10_FONT_ID, tr(STR_CHECK_SERIAL_OUTPUT), 3, true, EpdFontFamily::REGULAR,
-        UITheme::TextVerticalAlignment::TOP);
+    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 10, tr(STR_CHECK_SERIAL_OUTPUT));
 
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
+    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
     renderer.displayBuffer();
     return;
   }
 }
 
-void ClearCacheActivity::beginClear() {
-  LOG_DBG("CLEAR_CACHE", "User confirmed, starting cache clear");
-  {
-    RenderLock lock(*this);
-    state = CLEARING;
-  }
-  requestUpdateAndWait();
-  clearCache();
-}
-
 void ClearCacheActivity::clearCache() {
-  homecover::invalidateScenes();
-  CssParser::invalidateValidationMemo();
-  LOG_DBG("CLEAR_CACHE", "Clearing cache...");
-
   // Open .crosspoint directory
   auto root = Storage.open("/.crosspoint");
   if (!root || !root.isDirectory()) {
@@ -130,14 +124,14 @@ void ClearCacheActivity::clearCache() {
     file.getName(name, sizeof(name));
     String itemName(name);
 
-    // Only delete directories matching known book cache names.
+    // Only clean directories matching known book cache names. Top-level files
+    // such as global_stats.bin are intentionally skipped.
     if (file.isDirectory() && isBookCacheDirectoryName(itemName.c_str())) {
       String fullPath = "/.crosspoint/" + itemName;
-      LOG_DBG("CLEAR_CACHE", "Removing cache: %s", fullPath.c_str());
 
       file.close();  // Close before attempting to delete
 
-      if (Storage.removeDir(fullPath.c_str())) {
+      if (clearBookCacheDirectoryPreservingStats(fullPath.c_str())) {
         clearedCount++;
       } else {
         LOG_ERR("CLEAR_CACHE", "Failed to remove: %s", fullPath.c_str());
@@ -155,16 +149,52 @@ void ClearCacheActivity::clearCache() {
   requestUpdate();
 }
 
-void ClearCacheActivity::loop() {
-  if (state == WARNING) {
-    if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
+void ClearCacheActivity::startClearing() {
+  {
+    RenderLock lock(*this);
+    state = CLEARING;
+  }
+  if (requestUpdateAndWait() != RequestUpdateResult::Rendered) {
+    LOG_ERR("CLEAR_CACHE", "Clearing cache screen could not be rendered synchronously; aborting cache clear");
+    {
+      RenderLock lock(*this);
+      state = FAILED;
+    }
+    requestUpdate(true);
+    return;
+  }
 
-    if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
-      beginClear();
+  clearCache();
+}
+
+void ClearCacheActivity::loop() {
+  if (state != CLEARING && TouchHeaderBackButton::wasTapped(mappedInput, renderer)) {
+    goBack();
+    return;
+  }
+  if (state == WARNING) {
+    int x = 0;
+    int y = 0;
+    if (mappedInput.hasTouch() && mappedInput.wasScreenTouchDown(x, y)) {
+      const int action = TouchActionButtons::indexAt(touchActionLayout(renderer), x, y);
+      if (action == 0) {
+        mappedInput.suppressNextTouchTap();
+        startClearing();
+        return;
+      }
+      if (action == 1) {
+        mappedInput.suppressNextTouchTap();
+        goBack();
+        return;
+      }
+    }
+
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      startClearing();
+      return;
     }
 
     if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
-      LOG_DBG("CLEAR_CACHE", "User cancelled");
       goBack();
     }
     return;

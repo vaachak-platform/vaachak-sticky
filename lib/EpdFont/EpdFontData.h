@@ -4,9 +4,6 @@
 #pragma once
 #include <cstdint>
 
-// fontconvert.py, fontconvert_sdcard.py and the vector loader rasterize point sizes at this DPI.
-constexpr uint16_t FONT_RASTER_DPI = 150;
-
 /// Font metrics use "fixed-point 4" (4 fractional bits, i.e. 1/16-pixel
 /// resolution).  Both the 12.4 glyph advances (uint16_t) and the 4.4 kern
 /// values (int8_t) share the same 4 fractional bits, so they can be freely
@@ -25,6 +22,10 @@ constexpr int32_t HALF = 1 << (FRAC_BITS - 1);  // 8, added before shift for rou
 
 /// Convert an integer pixel value to 12.4 fixed-point.
 constexpr int32_t fromPixel(int px) { return static_cast<int32_t>(px) << FRAC_BITS; }
+
+/// Discard the two low bits of a 26.6 value, leaving four fractional bits.
+/// This preserves the final pixel snap when combining advances with fp4 kerning.
+constexpr int32_t truncate26_6_to_4(int32_t fp) { return fp >> 2; }
 
 /// Snap a fixed-point value to the nearest integer pixel.
 constexpr int toPixel(int32_t fp) { return static_cast<int>((fp + HALF) >> FRAC_BITS); }
@@ -176,7 +177,7 @@ typedef struct {
 EPD_PACKED_END
 
 /// Data stored for FONT AS A WHOLE
-typedef struct {
+typedef struct EpdFontData {
   const uint8_t* bitmap;                ///< Glyph bitmaps, concatenated
   const EpdGlyph* glyph;                ///< Glyph array
   const EpdUnicodeInterval* intervals;  ///< Valid unicode intervals for this font
@@ -190,34 +191,20 @@ typedef struct {
   const uint16_t* glyphToGroup;               ///< Per-glyph group ID (nullptr for contiguous-group fonts)
   const EpdKernClassEntry* kernLeftClasses;   ///< Sorted left-side class map (nullptr if none)
   const EpdKernClassEntry* kernRightClasses;  ///< Sorted right-side class map (nullptr if none)
-  /// Split form of the two class maps, used by the built-in fonts instead of the packed
-  /// EpdKernClassEntry arrays above (which are left null for them). Same total size — 2 + 1 bytes
-  /// per entry either way — but measurably faster: the class lookups are ~96% of getKerning(),
-  /// and splitting them measured -13 to -14% on that path. Two reasons. The binary search only
-  /// ever reads codepoints, so keeping the classId payload out of the searched array shrinks its
-  /// footprint by a third; and a uint16 array is naturally aligned where a 3-byte packed struct
-  /// leaves two of every three codepoint reads unaligned.
-  ///
-  /// SD-card fonts keep the packed form: the .cpfont format stores it verbatim and maps it in
-  /// place (see the static_asserts in SdCardFont.cpp). Whichever pointer is non-null selects the
-  /// representation, so the two coexist with one branch.
+  /// Built-in fonts split class-map codepoints from class IDs so the binary
+  /// search reads a naturally aligned, smaller array. SD-card fonts retain the
+  /// packed class maps above because .cpfont files map them in place.
   const uint16_t* kernLeftCodepoints;   ///< nullptr when this font uses the packed form
   const uint8_t* kernLeftClassIds;      ///< parallel to kernLeftCodepoints
   const uint16_t* kernRightCodepoints;  ///< nullptr when this font uses the packed form
   const uint8_t* kernRightClassIds;     ///< parallel to kernRightCodepoints
   const int8_t* kernMatrix;             ///< Flat leftClassCount x rightClassCount matrix, 4.4 fixed-point in pixels
-  /// Sparse (CSR) kerning — the built-in fonts use this instead of `kernMatrix`, which is left
-  /// null for them. Measured across the built-in set, 86.6% of the dense matrix entries are zero,
-  /// so storing only the non-zero ones is roughly a quarter of the size. Values are identical, so
-  /// layout and pagination are unaffected. SD-card fonts keep the dense matrix, same reason as
-  /// the class maps above.
-  ///
-  /// kernRowOffsets has kernLeftClassCount + 1 entries; row `l` occupies
-  /// [kernRowOffsets[l], kernRowOffsets[l+1]) in the other two arrays, sorted ascending by
-  /// column so the lookup can scan it and stop early.
-  const uint16_t* kernRowOffsets;        ///< nullptr when this font uses the dense matrix
-  const uint8_t* kernSparseCols;         ///< 0-based right class of each stored entry
-  const int8_t* kernSparseValues;        ///< 4.4 fixed-point value of each stored entry
+  /// Sparse built-in kerning. Row `l` occupies
+  /// [kernRowOffsets[l], kernRowOffsets[l+1]) in the column/value arrays.
+  /// SD-card fonts retain kernMatrix instead.
+  const uint16_t* kernRowOffsets;        ///< kernLeftClassCount + 1 entries, or nullptr for dense matrices
+  const uint8_t* kernSparseCols;         ///< 0-based right class for each non-zero entry
+  const int8_t* kernSparseValues;        ///< 4.4 fixed-point value for each non-zero entry
   uint16_t kernLeftEntryCount;           ///< Entries in kernLeftClasses
   uint16_t kernRightEntryCount;          ///< Entries in kernRightClasses
   uint8_t kernLeftClassCount;            ///< Number of distinct left classes (matrix rows)
@@ -243,39 +230,196 @@ typedef struct {
   /// answer from RAM-resident data without storage I/O.  Shares glyphMissCtx.
   /// nullptr for fonts whose interval table is already complete (built-ins).
   bool (*coverageHandler)(void* ctx, uint32_t codepoint);
-
-  /// Vector-font bitmap accessor (FreeInkFont / TtfEpdFont). When non-null,
-  /// GfxRenderer::getGlyphBitmap() returns vectorBitmapHandler(glyphMissCtx, glyph)
-  /// instead of indexing ->bitmap or going through the SdCardFont overflow path.
-  /// This lets a runtime-rasterized TTF fault + cache glyphs on ANY draw path
-  /// (via glyphMissHandler) without pre-warming. nullptr for every other font,
-  /// so the SD/built-in bitmap paths are unaffected (all fonts zero-init this).
-  const uint8_t* (*vectorBitmapHandler)(void* ctx, const EpdGlyph* glyph);
-
-  /// Dynamic kerning for handler-backed fonts (TTF via FreeInkFont): returns
-  /// the 4.4 fixed-point pixel adjustment for the pair, 0 when none. Checked
-  /// by getKerning() before the static class tables (handler fonts carry
-  /// none). Shares glyphMissCtx. nullptr for built-in and SD fonts, whose
-  /// kerning is baked into the tables above (all fonts zero-init this).
-  int8_t (*kernHandler)(void* ctx, uint32_t leftCp, uint32_t rightCp);
+#if CROSSINK_SCALABLE_FONTS
+  // Optional scalable backend. Metrics never rasterize; bitmap is consumed
+  // before the next bitmap request. These are null for legacy bitmap fonts.
+  const EpdGlyph* (*dynamicGlyphHandler)(void*, uint32_t) = nullptr;
+  const uint8_t* (*bitmapHandler)(void*, const EpdGlyph*) = nullptr;
+  int8_t (*kerningHandler)(void*, uint32_t, uint32_t) = nullptr;
+  uint32_t (*ligatureHandler)(void*, uint32_t, uint32_t) = nullptr;
+#endif
+#if CROSSINK_SCALABLE_FONTS
+  // Non-owning identity shared by all sizes of one scalable face.
+  const void* sizeFamily = nullptr;
+  uint8_t pointSize = 0;
+#endif
 } EpdFontData;
 
-// Solid Unicode symbols can be drawn as rectangles when the font lacks them.
 namespace syntheticGlyph {
+
 constexpr uint32_t FULL_BLOCK = 0x2588;
 constexpr uint32_t BLACK_SQUARE = 0x25A0;
+constexpr uint32_t GREEK_CAPITAL_GAMMA = 0x0393;
+constexpr uint32_t GREEK_SMALL_EPSILON = 0x03B5;
+constexpr uint32_t GREEK_SMALL_OMEGA = 0x03C9;
+constexpr uint32_t MODIFIER_LETTER_TURNED_COMMA = 0x02BB;
+constexpr uint32_t LEFT_SINGLE_QUOTATION_MARK = 0x2018;
+
 constexpr bool isSolid(uint32_t cp) { return cp == FULL_BLOCK || cp == BLACK_SQUARE; }
-constexpr bool isSymbol(uint32_t cp) { return cp == 0x2641 || cp == 0x1F728; }
-constexpr bool isSupported(uint32_t cp) { return isSolid(cp) || isSymbol(cp); }
-// One-bit fallback shapes, sampled in glyph coordinates at the current em size.
-inline bool ink(uint32_t cp, int x, int y, int width, int height) {
-  if (isSolid(cp)) return true;
-  if (!isSymbol(cp) || width <= 0 || height <= 0 || x < 0 || y < 0 || x >= width || y >= height) return false;
-  static constexpr uint16_t ORB[] = {0x0180, 0x0180, 0x07E0, 0x0180, 0x0180, 0x03C0, 0x0C30, 0x1818,
-                                     0x1008, 0x1008, 0x1008, 0x1008, 0x1818, 0x0C30, 0x03C0, 0x0000};
-  static constexpr uint16_t CIRCLED_CROSS[] = {0x0000, 0x07E0, 0x1818, 0x2184, 0x4182, 0x4182, 0x4182, 0x7FFE,
-                                               0x7FFE, 0x4182, 0x4182, 0x4182, 0x2184, 0x1818, 0x07E0, 0x0000};
-  const auto* rows = cp == 0x2641 ? ORB : CIRCLED_CROSS;
-  return (rows[y * 16 / height] & (uint16_t(0x8000) >> (x * 16 / width))) != 0;
+constexpr bool isGreekFallback(uint32_t cp) {
+  return cp == GREEK_CAPITAL_GAMMA || cp == GREEK_SMALL_EPSILON || cp == GREEK_SMALL_OMEGA;
 }
+constexpr bool isReplacementFallback(uint32_t cp) { return cp == 0xFFFD; }
+// Unicode White_Space plus invisible spacing/join controls that can survive shaping.
+// Line separators are blank here; paragraph/line breaking belongs to the reader parser.
+constexpr bool isZeroWidthSpace(uint32_t cp) {
+  return cp == 0x180E || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF;
+}
+constexpr bool isSpaceFallback(uint32_t cp) {
+  return (cp >= 0x0009 && cp <= 0x000D) || cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 ||
+         (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
+         cp == 0x3000 || isZeroWidthSpace(cp);
+}
+
+// Ogham can carry a stemline in fonts that draw one; preserve that native glyph.
+constexpr bool isBlankSpace(uint32_t cp, bool hasNativeGlyph) {
+  return isSpaceFallback(cp) && (cp != 0x1680 || !hasNativeGlyph);
+}
+
+// Font-relative approximations when the face has no blank glyph for a space.
+inline uint16_t spaceAdvanceX(uint32_t cp, uint16_t em, uint16_t space, uint16_t figure = 0, uint16_t punctuation = 0) {
+  if (isZeroWidthSpace(cp)) return 0;
+  if (em == 0) em = fp4::fromPixel(8);
+  if (space == 0) space = (em + 1) / 3;
+  switch (cp) {
+    case 0x2000:  // en quad
+    case 0x2002:  // en space
+      return (em + 1) / 2;
+    case 0x2001:  // em quad
+    case 0x2003:  // em space
+    case 0x3000:  // ideographic space
+      return em;
+    case 0x2004:
+      return (em + 1) / 3;
+    case 0x2005:
+      return (em + 2) / 4;
+    case 0x2006:
+      return (em + 3) / 6;
+    case 0x2007:
+      return figure ? figure : (em + 1) / 2;
+    case 0x2008:
+      return punctuation ? punctuation : space;
+    case 0x2009:  // thin space
+    case 0x202F:  // narrow no-break space
+      return (em + 2) / 5;
+    case 0x200A:
+      return (em + 5) / 10;
+    case 0x205F:
+      return (em * 4 + 9) / 18;
+    default:
+      return space;
+  }
+}
+constexpr uint32_t aliasCodepoint(uint32_t cp) {
+  return cp == MODIFIER_LETTER_TURNED_COMMA ? LEFT_SINGLE_QUOTATION_MARK : cp;
+}
+
+inline uint16_t solidAdvanceX(const EpdFontData* data, const EpdGlyph* emGlyph) {
+  if (emGlyph && emGlyph->advanceX > 0) {
+    return emGlyph->advanceX;
+  }
+  int px = data && data->ascender > 0 ? (data->ascender * 3 + 3) / 4 : 8;
+  if (px < 1) px = 1;
+  return static_cast<uint16_t>(fp4::fromPixel(px));
+}
+
+inline int solidHeight(const EpdFontData* data, uint32_t cp) {
+  int ascender = data && data->ascender > 0 ? data->ascender : 8;
+  if (cp == BLACK_SQUARE) {
+    int height = (ascender * 2 + 2) / 3;
+    return height > 1 ? height : 1;
+  }
+  return ascender > 1 ? ascender : 1;
+}
+
+inline int solidWidth(uint32_t cp, uint16_t advanceX, int height) {
+  const int advancePx = fp4::toPixel(advanceX);
+  if (cp == BLACK_SQUARE) {
+    return height < advancePx ? height : advancePx;
+  }
+  return advancePx > 1 ? advancePx : 1;
+}
+
+inline int solidLeft(uint32_t cp, uint16_t advanceX, int width) {
+  if (cp != BLACK_SQUARE) return 0;
+  const int advancePx = fp4::toPixel(advanceX);
+  return advancePx > width ? (advancePx - width) / 2 : 0;
+}
+
+inline int solidTop(const EpdFontData* data, uint32_t cp, int height) {
+  const int ascender = data && data->ascender > 0 ? data->ascender : height;
+  if (cp != BLACK_SQUARE || ascender <= height) return height;
+  return height + (ascender - height) / 2;
+}
+
+inline uint16_t replacementAdvanceX(const EpdFontData* data, const EpdGlyph* emGlyph) {
+  if (emGlyph && emGlyph->advanceX > 0) {
+    return emGlyph->advanceX;
+  }
+  int px = data && data->ascender > 0 ? (data->ascender * 3 + 3) / 4 : 8;
+  if (px < 3) px = 3;
+  return static_cast<uint16_t>(fp4::fromPixel(px));
+}
+
+inline int replacementHeight(const EpdFontData* data) {
+  const int ascender = data && data->ascender > 0 ? data->ascender : 8;
+  return ascender > 3 ? ascender : 3;
+}
+
+inline int replacementWidth(uint16_t advanceX, int height) {
+  const int advancePx = fp4::toPixel(advanceX);
+  int width = advancePx < height ? advancePx : height;
+  if (width < 3) width = 3;
+  return width;
+}
+
+inline int replacementLeft(uint16_t advanceX, int width) {
+  const int advancePx = fp4::toPixel(advanceX);
+  return advancePx > width ? (advancePx - width) / 2 : 0;
+}
+
+inline int replacementTop(const EpdFontData* data, int height) {
+  const int ascender = data && data->ascender > 0 ? data->ascender : height;
+  return ascender > height ? height + (ascender - height) / 2 : height;
+}
+
+inline uint16_t greekAdvanceX(const EpdFontData* data, const EpdGlyph* emGlyph, uint32_t cp) {
+  if (cp == GREEK_SMALL_OMEGA && emGlyph && emGlyph->advanceX > 0) {
+    return emGlyph->advanceX;
+  }
+  const int ascender = data && data->ascender > 0 ? data->ascender : 8;
+  int px = cp == GREEK_CAPITAL_GAMMA ? (ascender * 7 + 5) / 10 : (ascender * 3 + 3) / 4;
+  if (px < 1) px = 1;
+  return static_cast<uint16_t>(fp4::fromPixel(px));
+}
+
+inline int greekHeight(const EpdFontData* data, uint32_t cp) {
+  int ascender = data && data->ascender > 0 ? data->ascender : 8;
+  if (cp != GREEK_CAPITAL_GAMMA) {
+    ascender = (ascender * 3 + 3) / 4;
+  }
+  return ascender > 1 ? ascender : 1;
+}
+
+inline int greekWidth(uint32_t cp, uint16_t advanceX, int height) {
+  const int advancePx = fp4::toPixel(advanceX);
+  if (cp == GREEK_CAPITAL_GAMMA) {
+    const int width = height > 2 ? (height * 6 + 5) / 10 : height;
+    return width < advancePx ? width : advancePx;
+  }
+  return advancePx > 1 ? advancePx : 1;
+}
+
+inline int greekLeft(uint32_t cp, uint16_t advanceX, int width) {
+  const int advancePx = fp4::toPixel(advanceX);
+  if (cp == GREEK_CAPITAL_GAMMA) return 0;
+  return advancePx > width ? (advancePx - width) / 2 : 0;
+}
+
+inline int greekTop(const EpdFontData* data, uint32_t cp, int height) {
+  const int ascender = data && data->ascender > 0 ? data->ascender : height;
+  if (cp == GREEK_CAPITAL_GAMMA || ascender <= height) return height;
+  return height + (ascender - height) / 2;
+}
+
 }  // namespace syntheticGlyph

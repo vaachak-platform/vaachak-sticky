@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
@@ -8,60 +7,34 @@
 #include "HomeCoverCache.h"
 #include "RecentBooksStore.h"
 #include "UiAppHost.h"
-#include "apps_local/home/HomeMenuCore.h"
 #include "components/bars/tab-bar.h"
 #include "components/media/book-card.h"
 #include "components/media/cover-grid.h"
 
-class CoverGridHomeUi final : public UiAppHost {
+class CoverGridHomeUi final : public UiAppHost<16, 1> {
  public:
+  using UiScreen = UiAppHost<16, 1>::Screen;
   static constexpr int THUMB_HEIGHT = 400;
   static constexpr int GRID_COLUMNS = 3;
   static constexpr int GRID_ROWS = 2;
   static constexpr int MAX_BOOKS = 1 + GRID_COLUMNS * GRID_ROWS;
   static_assert(MAX_BOOKS <= HomeCoverCache::MAX_COVERS);
   explicit CoverGridHomeUi(GfxRenderer& renderer);
-  void begin(const std::vector<RecentBook>& books, bool hasOpds, bool hasContinueReading, bool plugins = false);
+  void begin(const std::vector<RecentBook>& books, bool hasPlugins, bool hasContinueReading, float featuredProgress);
   void refreshCoverPaths();
-  void prepareGeometry();
-  void setCoverLoading(bool value) { coverLoading = value; }
-  void setLoadingShell(bool value) { loadingShell = value; }
-  bool coversReady() const { return allCoversReady; }
-  freeink::ui::Rect coverArea(size_t index) const {
-    return index < coverAreas.size() ? coverAreas[index] : freeink::ui::Rect{};
-  }
   void setSelection(int selection) { selected = selection; }
-  void showDrawer() {
-    drawer = true;
-    resetUi();
-  }
-  bool isDrawerOpen() const { return drawer; }
-  bool closeDrawer() {
-    if (!drawer) return false;
-    drawer = false;
-    resetUi();
-    return true;
-  }
-  int selectedAction(const MappedInputManager& input, bool* isLongPress = nullptr);
-  // Exact generation height, shared by every slot and recorded during draw.
-  // Thumbs must be generated at the drawn size: rescaling a dithered 1-bit
-  // image aliases badly.
-  int thumbHeightFor() const;
-  static int preparationThumbHeight(GfxRenderer& renderer);
-  static constexpr int generatedThumbHeight(int slotHeight) { return std::max(1, slotHeight + 8); }
-  bool takeThumbHeightChanged();
-  static constexpr int PAGE_PREVIOUS = -6, PAGE_NEXT = -7, MENU_TOGGLE = -4, MENU_IGNORE = -8;
-  void setPage(int current, int total) {
-    page = current;
-    pages = total;
-  }
+  int selectedAction(const MappedInputManager& input);
+  // Exact generation size for a slot, recorded during draw. Rescaling a
+  // dithered 1-bit image aliases badly.
+  int thumbWidthFor(size_t index) const;
+  int thumbHeightFor(size_t index) const;
+  bool takeThumbHeightsChanged();
 
  private:
   static void screenFn(UiScreen& screen, void* user);
   static void onAction(const freeink::ui::ActionEvent& event, void* user);
   void draw(UiScreen& screen);
   void drawHeaderBand();
-  void drawLicorice(UiScreen& screen);
   void drawEmpty(UiScreen& screen);
   void drawCurrent(UiScreen& screen, freeink::ui::Rect rect, int coverRowHeight);
   void drawGrid(UiScreen& screen);
@@ -69,35 +42,24 @@ class CoverGridHomeUi final : public UiAppHost {
   void drawTabs(UiScreen& screen, freeink::ui::Rect rect);
   bool paintFramedCover(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, size_t index);
   void refreshCoverPath(size_t index);
-  void noteThumbHeight(int slotHeight);
+  void noteThumbSize(size_t index, int slotWidth, int slotHeight);
 
   HomeCoverCache coverCache;
   GfxRenderer& renderer;
   const std::vector<RecentBook>* books = nullptr;
   std::array<std::string, MAX_BOOKS> coverPaths;
-  int thumbHeight = 0;
-  bool thumbHeightChanged = false;
+  std::array<int, MAX_BOOKS> thumbWidths{};
+  std::array<int, MAX_BOOKS> thumbHeights{};
+  bool thumbHeightsChanged = false;
   int selected = 0;
-  int page = 0, pages = 1;
-  bool drawer = false;
-  bool coverLoading = false, allCoversReady = false, loadingShell = false;
-  std::array<freeink::ui::Rect, MAX_BOOKS> coverAreas{};
-  int bookProgress[MAX_BOOKS]{};
-  int shelfProgress(const RecentBook& book);
   int pending = -1;
-  bool pendingLongPress = false;
   int progress = -1;
-  uint64_t readingSeconds = 0;
-  bool readingTimeLoaded = false, readingTimeKnown = false;
-  bool hasOpds = false;
   bool hasPlugins = false;
-  bool hasContinueReading = false;
   char progressText[12]{};
-  freeink::ui::HeaderProps shelfStatus{};
   // Component styles and interaction tables stay off the render task's stack.
   freeink::ui::BookCardProps card;
   freeink::ui::CoverGridProps grid;
   freeink::ui::Rect gridBounds{};
   freeink::ui::TabBarProps tabs;
-  std::array<freeink::ui::TabItem, homemenu::kMaxVisible> tabItems;
+  std::array<freeink::ui::TabItem, 5> tabItems;
 };

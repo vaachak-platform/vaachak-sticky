@@ -1,35 +1,25 @@
 #include "UiListActivity.h"
 
-#include <BoardConfig.h>
-
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Logging.h>
 
 #include <algorithm>
 
-#include "HapticFeedback.h"
 #include "MappedInputManager.h"
-#include "apps_local/ui/PixelMenuTheme.h"
-#include "apps_local/ui/SettingsMenuStyle.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
-#include "hellosticky/stationery_shell.h"
 #include "fontIds.h"
 
 namespace fui = freeink::ui;
 
-UiListActivity::UiListActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
-                               const bool wantsTouchLongPress, const bool pixelChrome)
-    : Activity(name, renderer, mappedInput),
-      UiAppHost(renderer),
-      wantsTouchLongPress(wantsTouchLongPress),
-      pixelChrome(pixelChrome) {}
+UiListActivity::UiListActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput)
+    : Activity(name, renderer, mappedInput), Host(renderer) {}
 
 void UiListActivity::onEnter() {
   Activity::onEnter();
   activeNav().reset();
-  buttonFocus = !mappedInput.hasTouch();
-  resetUi();
+  Host::reset();
   app.on(ACTION_ROW, &UiListActivity::rowActionTrampoline, this);
   app.setScreen(&UiListActivity::screenTrampoline, this);
   requestUpdate();
@@ -46,7 +36,6 @@ void UiListActivity::rowActionTrampoline(const fui::ActionEvent& event, void* us
 }
 
 void UiListActivity::onRowAction(const fui::ActionEvent& event) {
-  haptic_feedback::touchAction(event.longPress);
   activeNav().selected = event.value;
   if (event.longPress) {
     onRowLongPress(event.value);
@@ -56,7 +45,8 @@ void UiListActivity::onRowAction(const fui::ActionEvent& event) {
 }
 
 bool UiListActivity::handleButtons() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+      TouchHeaderBackButton::wasTapped(mappedInput, renderer)) {
     onBackButton();
     return true;
   }
@@ -68,23 +58,23 @@ bool UiListActivity::handleButtons() {
   return false;
 }
 
-bool UiListActivity::routeListTouch() {
-  // Touch goes through the FreeInkApp: render() registered the row hit rects;
-  // route the snapshot and let the action trampoline dispatch.
-  const auto route = UiAppHost::routeTouch(mappedInput, wantsTouchLongPress);
-  if (route.routed && route.snap.touchReleased && buttonFocus.exchange(false)) requestUpdate();
-  // No pressed-state repaint: the render it triggers would drop a slow tap's
-  // release inside the uiReady window (tap-to-activate needed two taps), and
-  // it costs a second e-ink refresh per tap.
-  if (route.routed && app.invalidated()) requestUpdate();
-  return static_cast<bool>(route);  // dispatched to the action handler
+bool UiListActivity::routeTouch(const MappedInputManager& input) {
+  freeink::ui::ActionEvent event;
+  const bool routed = Host::routeTouch(input, event);
+  if (routed && app.invalidated()) requestUpdate();
+  return static_cast<bool>(event);
 }
 
+bool UiListActivity::routeListTouch() { return routeTouch(mappedInput); }
+
 void UiListActivity::moveSelectionTo(const int index) {
-  buttonFocus = true;
-  app.clearTapFlash();
   activeNav().requestSelection(index);
   requestUpdate();
+}
+
+void UiListActivity::requestUpdate(const bool immediate) {
+  closeRouting();
+  Activity::requestUpdate(immediate);
 }
 
 void UiListActivity::loop() {
@@ -127,20 +117,10 @@ void UiListActivity::navigateButtons() {
   });
 }
 
-void UiListActivity::useCompactSettingsRows() {
-  compactSettingsRows = true;
-  uiTarget.setFont(pixelui::kSmall, toybox::kButtonFontId);
-  uiTarget.setFont(4, toybox::kLibraryFontId);
-}
-
-void UiListActivity::syncListViewport(UiScreen& screen, fui::ListProps& props, const int selectionOffset,
-                                      const bool reserveTrailing) {
-  if (pixelChrome) pixelui::styleList(props);
-  if (compactSettingsRows) settingsui::styleRows(props);
-  if (reserveTrailing) props.trailingCentered = false;
+void UiListActivity::syncListViewport(UiScreen& screen, fui::ListProps& props, const int selectionOffset) {
   props.toggleCheckbox = true;
-  props.toggleWidth = props.checkboxCheckmark ? 34 : 28;
-  props.toggleHeight = props.toggleWidth;
+  props.toggleWidth = 28;
+  props.toggleHeight = 28;
   props.partialTrailingRow = true;
   auto& n = activeNav();
   const int prevTop = n.top;
@@ -160,25 +140,11 @@ void UiListActivity::syncListViewport(UiScreen& screen, fui::ListProps& props, c
       props.topIndex = static_cast<uint16_t>(prevTop);
     }
   }
-  // Keep the logical selection for ListNav's measured viewport feedback.
-  // Hiding the index itself makes onListRendered think it is off-screen.
-  if (mappedInput.hasTouch() && !buttonFocus) {
-    props.rowStyles.selected = props.rowStyles.normal;
-    props.selectionMarker = fui::SelectionMarker::None;
-  }
 }
 
 void UiListActivity::drawChrome() {
   const char* title = headerTitle();
   if (!title) return;
-  if (BoardConfig::isSticky()) {
-    hellosticky::stationery::mappedCompactHeader(renderer, title);
-    return;
-  }
-  if (pixelChrome) {
-    pixelui::drawHeader(renderer, title, I18N.getLanguage() != Language::EN);
-    return;
-  }
   const auto& metrics = UITheme::getInstance().getMetrics();
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, renderer.getScreenWidth(), metrics.headerHeight}, title);
 }
@@ -188,27 +154,20 @@ void UiListActivity::drawFooter() {
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 }
 
-bool UiListActivity::drawsOwnStationeryFrame() const { return BoardConfig::isSticky(); }
-
 void UiListActivity::render(RenderLock&&) {
-  const auto started = millis();
   renderer.clearScreen();
   drawChrome();
-  renderUi();
+  Host::render();
   // Wrapped labels grow rows, so fewer rows can fit than the fixed-height
   // estimate ListNav plans with. list() reports the real layout back
   // (ListNav::onListRendered); when the selection landed past the drawn rows
   // the nav advanced the viewport and asked for another build. Bounded: top
   // strictly advances toward the selection each pass.
-  int rebuilds = 0;
-  for (; activeNav().consumeRebuildNeeded() && rebuilds < 8; ++rebuilds) {
+  for (int pass = 0; activeNav().consumeRebuildNeeded() && pass < 8; ++pass) {
     renderer.clearScreen();
     drawChrome();
-    renderUi();
+    Host::render();
   }
-  if (rebuilds) LOG_DBG("LIST", "%s layout correction passes=%d", name.c_str(), rebuilds);
   drawFooter();
-  const auto prepared = millis();
   renderer.displayBuffer();
-  LOG_DBG("LIST", "%s prepare=%lu ms display=%lu ms", name.c_str(), prepared - started, millis() - prepared);
 }

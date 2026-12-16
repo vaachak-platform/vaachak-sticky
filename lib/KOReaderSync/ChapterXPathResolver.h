@@ -19,30 +19,31 @@ class ChapterXPathResolver {
   static std::string findXPathForParagraph(const std::shared_ptr<Epub>& epub, int spineIndex, uint16_t paragraphIndex);
 
   /**
-   * Resolve a zero-based visible-codepoint offset in a spine item to its real
-   * XHTML ancestry path plus text-node offset.
+   * Resolve the Nth list item in a spine item to its real XHTML ancestry path.
    *
-   * Offsets count every body codepoint the way ChapterHtmlSlimParser does, so the
-   * text may live in any element (<p>, <div>, <span>, <li>, headings, ...).
-   * Whitespace-only runs are never used as anchors; a target inside one resolves
-   * at the start of the next text run.
-   *
-   * Returns a KOReader-compatible path like:
-   * /body/DocFragment[8]/body/div[2]/section[1]/p[4]/text()[1].0
-   *
-   * An empty string means parsing failed or no text exists at or after the offset.
+   * An empty string means parsing failed or the list item index was not found.
    */
-  static std::string findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex,
-                                                   uint32_t visibleTextOffset);
+  static std::string findXPathForListItem(const std::shared_ptr<Epub>& epub, int spineIndex, uint16_t listItemIndex);
 
   /**
    * Resolve intra-spine progress to a real XHTML ancestry path plus text offset.
-   * Progress is measured over all visible body text (see findXPathForVisibleTextOffset).
+   * Counts all visible body text, excluding trailing XML formatting whitespace.
    *
    * Returns a KOReader-compatible path like:
    * /body/DocFragment[8]/body/div[2]/section[1]/p[4]/text().96
    *
    * An empty string means parsing failed or the location could not be resolved.
    */
-  static std::string findXPathForProgress(const std::shared_ptr<Epub>& epub, int spineIndex, float intraSpineProgress);
+  static std::string findXPathForProgress(const std::shared_ptr<Epub>& epub, int spineIndex, float intraSpineProgress,
+                                          uint8_t minimumPathDepth = 0);
+
+  // minimumPathDepth keeps split-book anchors inside the mapped children,
+  // selecting the next child (or the last content character at the end).
+  // Resolve a zero-based visible Unicode codepoint offset. This is the stable
+  // page position stored in CrossInk's section cache, independent of layout.
+  // Text may live directly in body or in any visible element. XML whitespace
+  // targets advance to the next non-whitespace codepoint without renumbering
+  // text nodes. With no following text, return empty (or the split-book fallback).
+  static std::string findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, int spineIndex,
+                                                   uint32_t visibleTextOffset, uint8_t minimumPathDepth = 0);
 };

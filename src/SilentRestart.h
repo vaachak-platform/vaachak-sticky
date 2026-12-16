@@ -1,28 +1,58 @@
 #pragma once
 
-// Finish a WiFi session. ESP.restart() with an RTC_NOINIT flag that survives
-// the reboot, so setup() skips the boot splash and routes straight to a
-// destination. Used to clear heap fragmentation accumulated during a wifi
-// session. The live frontlight state rides along in the same flag so the
-// reboot is invisible: the light comes back exactly as it was, regardless of
-// the Restore Light on Wake preference.
-//
-// FORK: only non-touch devices take that restart path. Touch-capable devices
-// tear WiFi down normally instead, to preserve external touch/frontlight
-// peripheral state.
+#include <cstdint>
+#include <string>
 
-void silentRestart();            // home screen
-void silentRestartToReader();    // currently-open EPUB (APP_STATE.openEpubPath)
-void silentRestartToSettings();  // settings screen
-// Borrowed UI strings require an actual reset to replace a language pack.
-void restartToSettingsAfterLanguageChange();
-// Reboot into the File Transfer > Join Network flow on a pristine heap, so the
-// WiFi + WebServer working set has the contiguous RAM it needs on all boards (including Sticky).
-void silentRestartToJoinNetwork();
+// ESP.restart() with an RTC_NOINIT flag that survives the reboot, so setup()
+// skips the boot splash and routes straight to a destination. Used to clear
+// heap fragmentation accumulated during a wifi session.
+// False means the restart was suppressed or a checked storage flush failed;
+// the caller must remain usable. No destination token is armed on failure.
 
-// Reboots immediately after an activity releases exclusive raw storage. The
-// RTC target ensures setup() lands on Home instead of resuming a reader.
-void restartToHomeAfterStorageHandoff();
-// Same handoff reboot, landing in the shelf app that was open (the title the
-// shelf recorded when it opened it), or on Home if nothing was.
-void restartToAppAfterStorageHandoff();
+enum class NetworkBootTarget : uint32_t {
+  OTA = 2,
+  OPDS = 3,
+  KOREADER_SYNC = 4,
+  KOREADER_AUTH = 5,
+  FILE_TRANSFER = 6,
+  MANAGE_FONTS = 7,
+  DOWNLOAD_ASSETS = 8,
+  PLUGINS = 9,
+};
+
+constexpr bool isNetworkBootTargetValue(const uint32_t value) {
+  switch (static_cast<NetworkBootTarget>(value)) {
+    case NetworkBootTarget::OTA:
+    case NetworkBootTarget::OPDS:
+    case NetworkBootTarget::KOREADER_SYNC:
+    case NetworkBootTarget::KOREADER_AUTH:
+    case NetworkBootTarget::FILE_TRANSFER:
+    case NetworkBootTarget::MANAGE_FONTS:
+    case NetworkBootTarget::DOWNLOAD_ASSETS:
+    case NetworkBootTarget::PLUGINS:
+      return true;
+  }
+  return false;
+}
+
+static_assert(isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::OTA)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::OPDS)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::KOREADER_SYNC)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::KOREADER_AUTH)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::FILE_TRANSFER)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::MANAGE_FONTS)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::DOWNLOAD_ASSETS)) &&
+                  isNetworkBootTargetValue(static_cast<uint32_t>(NetworkBootTarget::PLUGINS)),
+              "Every network boot target must pass RTC target validation");
+
+bool silentRestart();                                            // home screen
+bool silentRestartToReader(bool cleanImageBaseOnEntry = false);  // currently-open EPUB (APP_STATE.openEpubPath)
+// Reboots immediately after an activity releases exclusive raw storage.
+bool restartToHomeAfterStorageHandoff();
+bool silentRestartToNetwork(NetworkBootTarget target, uint32_t payload = 0);
+bool silentRestartToManageFonts();
+
+void armSilentRestartReaderPageBuild(const std::string& bookPath, uint16_t spineIndex, uint16_t targetPage,
+                                     bool autoPageTurnActive);
+bool consumeSilentRestartReaderPageBuild(const std::string& bookPath, uint16_t& spineIndex, uint16_t& targetPage,
+                                         bool& autoPageTurnActive);

@@ -1,11 +1,15 @@
 #pragma once
 
+#include <Arena.h>
 #include <HalStorage.h>
 
-#include <memory>
+#include <array>
+#include <initializer_list>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "CssStyle.h"
 
@@ -17,48 +21,60 @@
  * a rule database that can be queried during HTML parsing.
  *
  * Supported selectors:
- *   - Compounds of an optional element, #id and up to 4 classes: p, .a, p.a.b, #id, p#id.a
- *   - Descendant and child combinators between compounds: div.poem p, blockquote > p
+ *   - Element selectors: p, div, h1, etc.
+ *   - Class selectors: .classname
+ *   - Combined: element.classname
  *   - Grouped: selector1, selector2 { }
- * Matching rules are applied in specificity order (ids, then classes, then elements).
+ *   - Two-part descendant: ancestor subject (e.g. "div p", "section.chapter p")
  *
  * Not supported (silently ignored):
- *   - Sibling combinators (+, ~), attribute selectors, pseudo-classes and pseudo-elements
+ *   - Three-or-more-part descendant selectors
+ *   - Child/sibling combinators (>, +, ~)
+ *   - Pseudo-classes and pseudo-elements
  *   - Media queries (content is skipped)
- *   - @import, @font-face, etc.
+ *   - @import and other at-rules (except @font-face)
  */
-// Hashed identity of an open element, used to match descendant/child selectors.
-struct CssAncestor {
-  static constexpr uint8_t MAX_CLASSES = 4;  // classes past the fourth are not matchable
-  uint32_t tagHash = 0;
-  uint32_t idHash = 0;  // 0 when the element has no id
-  uint32_t classHashes[MAX_CLASSES] = {};
-  uint8_t classCount = 0;
+
+/**
+ * Represents one open ancestor element in the HTML parse tree.
+ * The `depth` field is used by ChapterHtmlSlimParser for stack management;
+ * CssParser only reads `tag` and `classAttr` for selector matching.
+ */
+struct CssAncestorEntry {
+  int depth = 0;
+  std::string tag;
+  std::string classAttr;
+  std::string idAttr;
+};
+
+struct CssFontFace {
+  uint32_t family = 0;
+  bool bold = false;
+  bool italic = false;
+  std::string href;
 };
 
 class CssParser {
  public:
-  enum class ParseResult : uint8_t {
-    Complete,
-    Partial,
-    Error,
-  };
-
   enum class CacheStatus : uint8_t {
     Missing,
+    Invalid,
     Complete,
     Partial,
-    Invalid,
-  };
-
-  enum class CacheLoadResult : uint8_t {
-    Complete,
-    LowMemory,
-    Invalid,
+    RuleLimited,
   };
 
   // Bump when CSS cache format or rules change; section caches are invalidated when this changes
-  static constexpr uint8_t CSS_CACHE_VERSION = 19;
+  static constexpr uint32_t CSS_CACHE_MAGIC = 0x435843FF;  // bytes: 0xFF, "CXC"
+  static constexpr uint8_t CSS_CACHE_VERSION = 25;
+
+  // Source text is streamed, never loaded as one allocation. PSRAM readers
+  // can admit larger publisher stylesheets; rule-count and internal-heap
+  // guards still bound the transient selector map on every device.
+  static size_t maxSourceBytes() { return psramHeapAvailable() ? 512U * 1024U : 128U * 1024U; }
+
+  static constexpr size_t MAX_DESCENDANT_RULES = 100;
+  static constexpr size_t CSS_INDEX_BYTES_PER_RULE = 8;
 
   explicit CssParser(std::string cachePath) : cachePath(std::move(cachePath)) {}
   ~CssParser() = default;
@@ -71,29 +87,24 @@ class CssParser {
    * Load and parse CSS from a file stream.
    * Can be called multiple times to accumulate rules from multiple stylesheets.
    * @param source Open file handle to read from
-   * @return Complete unless bounded storage stopped rule growth or the source was invalid
+   * @return true if parsing completed (even if no rules found)
    */
-  ParseResult loadFromStream(HalFile& source);
+  bool loadFromStream(HalFile& source, std::string_view baseDir = {});
+  static uint32_t hashFontFamily(std::string_view name);
+  static bool loadFontFaces(const std::string& cachePath, std::vector<CssFontFace>& out);
 
   /**
-   * Look up the style for an HTML element, merging every matching rule in specificity order.
+   * Look up the style for an HTML element, considering tag name, class attributes, and ancestors.
+   * Applies CSS cascade: element style < descendant rules < class style < element.class style
    *
    * @param tagName The HTML element name (e.g., "p", "div")
    * @param classAttr The class attribute value (may contain multiple space-separated classes)
-   * @param idAttr The id attribute value (may be empty)
-   * @param ancestors Open ancestors, outermost first; the last entry is the direct parent
-   * @param firstLetter Resolve the element's ::first-letter rules instead of its own
+   * @param ancestors Open ancestor elements in the parse tree, innermost last
    * @return Combined style with all applicable rules merged
    */
   [[nodiscard]] CssStyle resolveStyle(std::string_view tagName, std::string_view classAttr,
-                                      std::string_view idAttr = {}, const CssAncestor* ancestors = nullptr,
-                                      size_t ancestorCount = 0, bool firstLetter = false) const;
-
-  /** True when any ::first-letter rule is stored, so callers can skip that lookup. */
-  [[nodiscard]] bool hasFirstLetterRules() const { return hasFirstLetterRules_; }
-
-  [[nodiscard]] static CssAncestor makeAncestor(std::string_view tagName, std::string_view classAttr,
-                                                std::string_view idAttr);
+                                      const std::vector<CssAncestorEntry>& ancestors = {}, std::string_view idAttr = {},
+                                      bool firstLetter = false) const;
 
   /**
    * Parse an inline style attribute string.
@@ -105,26 +116,38 @@ class CssParser {
   /**
    * Check if any rules have been loaded
    */
-  [[nodiscard]] bool empty() const { return entryCount_ == 0; }
+  [[nodiscard]] bool empty() const {
+    return parsedRuleCount() == 0 && cacheRuleOffsets_.empty() && descendantRules_.empty();
+  }
 
   /**
    * Get count of loaded rule sets
    */
-  [[nodiscard]] size_t ruleCount() const { return entryCount_; }
+  [[nodiscard]] size_t ruleCount() const { return parsedRuleCount() == 0 ? cachedRuleCount_ : parsedRuleCount(); }
 
   /**
    * Clear all loaded rules
    */
   void clear() {
-    residentResource_ = residentMedia_ = 0;
-    entries_.reset();
-    selectorPool_.reset();
-    stylePool_.reset();
-    entryCount_ = entryCapacity_ = 0;
-    selectorPoolSize_ = selectorPoolCapacity_ = 0;
-    styleCount_ = styleCapacity_ = 0;
-    ruleGrowthStopped_ = false;
-    hasIdRules_ = hasCompoundRules_ = hasContextualRules_ = hasFirstLetterRules_ = false;
+    decltype(fontFaces_){}.swap(fontFaces_);
+    // These buffers can grow large during chapter indexing. Swap with empty
+    // vectors so the capacity is released back to the heap, matching the old
+    // post-index cleanup behavior callers relied on.
+    decltype(rulesBySelector_){}.swap(rulesBySelector_);
+    parsedRuleArena_.release();
+    parsedRuleBuckets_ = nullptr;
+    parsedRuleHead_ = nullptr;
+    psramParsedRuleCount_ = 0;
+    decltype(descendantRules_){}.swap(descendantRules_);
+    decltype(cacheRuleOffsets_){}.swap(cacheRuleOffsets_);
+    cachedRuleArena_.release();
+    cachedRules_ = nullptr;
+    cachedRuleTableCount_ = 0;
+    cacheIndexLoaded_ = false;
+    cachedRuleCount_ = 0;
+    cachePartial_ = false;
+    clearDiskRuleMemo();
+    ruleLimitReached_ = false;
   }
 
   /**
@@ -132,10 +155,10 @@ class CssParser {
    */
   bool hasCache() const;
 
-  /** Read the cache header without hydrating its rule map. */
+  /**
+   * Validate the cache structure without hydrating any rule containers.
+   */
   CacheStatus inspectCache() const;
-  bool cacheAlreadyValidated() const { return cacheValidated; }
-  static void invalidateValidationMemo();
 
   /**
    * Delete CSS rules cache file exists
@@ -144,108 +167,159 @@ class CssParser {
 
   /**
    * Save parsed CSS rules to a cache file.
+   * @param complete false when the cache contains only rules parsed before a safe low-memory stop
    * @return true if cache was written successfully
    */
-  bool saveToCache(bool complete) const;
+  bool saveToCache(bool complete = true, bool terminal = false) const;
+  bool ruleLimitReached() const { return ruleLimitReached_; }
 
   /**
    * Load CSS rules from a cache file.
    * Clears any existing rules before loading.
-   * @return Complete when loaded, LowMemory when it should be retried, otherwise Invalid
+   * @return true if cache was loaded successfully
    */
-  CacheLoadResult loadFromCache();
-  void retainForReader(bool enabled) {
-    retainRules_ = enabled;
-    if (!enabled) clear();
-  }
-  void releaseWorkingRules();
+  bool loadFromCache();
+
+  // Estimate the two most useful non-body bitmap sizes from cached stylesheet
+  // declarations without hydrating rules. Heading selectors take priority.
+  // Values use 1/256 em; absent/invalid CSS retains the default size policy.
+  std::array<uint16_t, 2> contentFontSizeScales() const;
+
+  /**
+   * True when the last loaded/saved cache is a usable but incomplete CSS parse.
+   */
+  [[nodiscard]] bool isCachePartial() const { return cachePartial_; }
 
  private:
-  bool retainRules_ = false;
-  uint32_t residentResource_ = 0, residentMedia_ = 0;
-  mutable bool cacheValidated = false;
-  enum class RuleInsertResult : uint8_t {
-    Inserted,
-    Merged,
-    Limit,
-    OutOfMemory,
+  std::vector<CssFontFace> fontFaces_;
+  bool parseFontFace(std::string_view declarations, std::string_view baseDir);
+  static constexpr uint8_t CSS_CACHE_FLAG_PARTIAL = 1 << 0;
+  static constexpr uint8_t CSS_CACHE_FLAG_RULE_LIMIT = 1 << 1;
+  static constexpr uint8_t CSS_CACHE_FLAGS = CSS_CACHE_FLAG_PARTIAL | CSS_CACHE_FLAG_RULE_LIMIT;
+
+  struct DescendantRule {
+    std::string ancestorSelector;  // e.g. "div", ".chapter", "section.body"
+    std::string subjectSelector;   // e.g. "p", ".indent", "p.indent"
+    CssStyle style;
   };
 
-  enum class PoolResult : uint8_t {
-    Ready,
-    Limit,
-    OutOfMemory,
+  // Lookup key for a multi-piece selector. The pieces are hashed and compared
+  // as if concatenated, so callers can look up composite keys without
+  // materializing the concatenation in a scratch buffer. Constructed from a
+  // braced list of any arity, e.g. `CompositeKey{tagName, ".", cls}` or
+  // `CompositeKey{".", cls}`. The initializer_list's backing array lives for
+  // the full expression, which covers the lifetime of the find() call.
+  struct CompositeKey {
+    std::initializer_list<std::string_view> pieces;
+    CompositeKey(std::initializer_list<std::string_view> p) noexcept : pieces(p) {}
   };
 
-  // A lookup key assembled from views, so keys are compared without being copied
-  // into a buffer. Stored keys are the canonical subject compound (element, #id,
-  // sorted classes), optionally followed by CONTEXT_SEPARATOR and the lowercase
-  // ancestor part of a descendant/child selector (e.g. "div.poem > ").
-  struct KeyPieces {
-    static constexpr size_t MAX_PIECES = 14;
-    std::string_view piece[MAX_PIECES];
-    uint8_t count = 0;
-    size_t length = 0;
-    bool add(const std::string_view view) {
-      if (view.empty()) return true;
-      if (count == MAX_PIECES) return false;
-      piece[count++] = view;
-      length += view.size();
-      return true;
-    }
+  // ASCII-case-insensitive transparent hash/equal. Stored selectors and lookup
+  // keys are compared without regard to case, so callers may insert and look up
+  // using whatever case the CSS source or HTML element name happens to use.
+  // Bodies live in CssParser.cpp so they can share the file-local asciiToLower.
+  struct SvHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept;
+    size_t operator()(const std::string& s) const noexcept;
+    size_t operator()(CompositeKey k) const noexcept;
+  };
+  struct SvEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept;
+    bool operator()(const std::string& a, std::string_view b) const noexcept;
+    bool operator()(std::string_view a, const std::string& b) const noexcept;
+    bool operator()(const std::string& a, const std::string& b) const noexcept;
+    bool operator()(CompositeKey a, std::string_view b) const noexcept;
+    bool operator()(std::string_view a, CompositeKey b) const noexcept;
   };
 
-  struct SelectorEntry {
-    uint32_t offset;
-    uint16_t styleIndex;
-    uint16_t length;
+  // Storage: maps selector -> style properties. Hash/equal are case-insensitive.
+  std::unordered_map<std::string, CssStyle, SvHash, SvEqual> rulesBySelector_;
+  // Simple rules dominate publisher CSS. A fallible PSRAM arena avoids one
+  // internal allocation per map node/key; C3 keeps the existing guarded map.
+  // At most 1500 rules and 256 bytes per selector are admitted by the parser.
+  struct ParsedRule {
+    ParsedRule* bucketNext = nullptr;
+    ParsedRule* next = nullptr;
+    std::string_view selector;
+    CssStyle style;
   };
-  static_assert(sizeof(SelectorEntry) == 8);
-
-  // Bounded flat storage keeps every growth operation fallible and avoids the
-  // throwing node allocations used by std::unordered_map.
-  std::unique_ptr<SelectorEntry[]> entries_;
-  std::unique_ptr<char[]> selectorPool_;
-  std::unique_ptr<CssStyle[]> stylePool_;
-  uint16_t entryCount_ = 0;
-  uint16_t entryCapacity_ = 0;
-  uint32_t selectorPoolSize_ = 0;
-  uint32_t selectorPoolCapacity_ = 0;
-  uint16_t styleCount_ = 0;
-  uint16_t styleCapacity_ = 0;
-  bool ruleGrowthStopped_ = false;
-  // Let resolveStyle skip lookups no stored rule can satisfy.
-  bool hasIdRules_ = false;
-  bool hasCompoundRules_ = false;
-  bool hasContextualRules_ = false;
-  bool hasFirstLetterRules_ = false;
+  static constexpr size_t PARSED_RULE_BUCKETS = 256;
+  const bool usePsramParsedRules_ = psramHeapAvailable();
+  Arena parsedRuleArena_{ArenaBacking::PsramOnly};
+  ParsedRule** parsedRuleBuckets_ = nullptr;
+  ParsedRule* parsedRuleHead_ = nullptr;
+  size_t psramParsedRuleCount_ = 0;
+  size_t parsedRuleCount() const { return rulesBySelector_.size() + psramParsedRuleCount_; }
+  ParsedRule* findPsramParsedRule(std::string_view selector) const;
+  bool addPsramParsedRule(std::string_view selector, const CssStyle& style);
+  std::vector<DescendantRule> descendantRules_;
 
   std::string cachePath;
+  bool cachePartial_ = false;
+  bool ruleLimitReached_ = false;
+
+  struct SelectorEntry {
+    uint32_t hash;
+    uint32_t offset;
+  };
+  static_assert(sizeof(SelectorEntry) == CSS_INDEX_BYTES_PER_RULE,
+                "SelectorEntry size changed; update CSS_INDEX_BYTES_PER_RULE");
+  struct CachedRule {
+    uint32_t hash;
+    uint32_t secondaryHash;
+    uint16_t selectorLen;
+    CssStyle style;
+  };
+  Arena cachedRuleArena_{psramHeapAvailable() ? ArenaBacking::PsramOnly : ArenaBacking::Default};
+  CachedRule* cachedRules_ = nullptr;
+  size_t cachedRuleTableCount_ = 0;
+  mutable bool cacheIndexLoaded_ = false;
+  mutable size_t cachedRuleCount_ = 0;
+  mutable std::vector<SelectorEntry> cacheRuleOffsets_;
+
+  // Optional disk-fallback working set. Exact selectors avoid hash collisions;
+  // longer selectors remain correct through the ordinary disk path.
+  static constexpr size_t DISK_RULE_MEMO_COUNT = 4;
+  static constexpr size_t DISK_RULE_MEMO_SELECTOR_BYTES = 64;
+  struct DiskRuleMemoEntry {
+    char selector[DISK_RULE_MEMO_SELECTOR_BYTES]{};
+    uint16_t length = 0;
+    CssStyle style;
+  };
+  static_assert(sizeof(DiskRuleMemoEntry) * DISK_RULE_MEMO_COUNT <= 1024,
+                "Disk CSS working set must stay within 1 KiB");
+  mutable std::unique_ptr<DiskRuleMemoEntry[]> diskRuleMemo_;
+  mutable size_t diskRuleMemoNext_ = 0;
+#ifdef CROSSINK_CSS_PROFILE
+  mutable uint32_t diskRuleMemoHits_ = 0;
+  mutable uint32_t diskRuleReads_ = 0;
+#endif
+  void clearDiskRuleMemo() const;
 
   // Internal parsing helpers
-  bool restoreCacheBackupIfNeeded() const;
-  void processRuleBlockWithStyle(std::string_view selectorGroup, const CssStyle& style);
-  [[nodiscard]] int compareEntryToPieces(const SelectorEntry& entry, const KeyPieces& key,
-                                         bool prefixOnly = false) const;
-  [[nodiscard]] size_t lowerBound(const KeyPieces& key, bool& exact) const;
-  [[nodiscard]] std::string_view selectorAt(size_t index) const;
-  RuleInsertResult insertOrMerge(const KeyPieces& key, const CssStyle& style);
-  void noteRuleShape(std::string_view storedKey);
-  PoolResult ensureEntryCapacity(size_t needed);
-  PoolResult ensureSelectorPoolCapacity(size_t needed);
-  PoolResult ensureStyleCapacity(size_t needed);
-  PoolResult internStyle(const CssStyle& style, uint16_t& indexOut);
+  [[nodiscard]] bool processRuleBlockWithStyle(std::string_view selectorGroup, const CssStyle& style);
+  static bool selectorMatchesElement(std::string_view selector, std::string_view tag, std::string_view classAttr);
   static CssStyle parseDeclarations(std::string_view declBlock);
   static void parseDeclarationIntoStyle(std::string_view decl, CssStyle& style);
-  static void parseBorderDeclaration(std::string_view name, std::string_view value, CssStyle& style);
 
   // Individual property value parsers
   static CssTextAlign interpretAlignment(std::string_view val);
   static CssFontStyle interpretFontStyle(std::string_view val);
   static CssFontWeight interpretFontWeight(std::string_view val);
+  static CssFontVariantCaps interpretFontVariantCaps(std::string_view val);
   static CssTextDecoration interpretDecoration(std::string_view val);
   static CssLength interpretLength(std::string_view val);
-  static bool tryInterpretFontSize(std::string_view val, CssLength& out);
   /** Returns true only when a numeric length was parsed (e.g. 2em, 50%). False for auto/inherit/initial. */
   static bool tryInterpretLength(std::string_view val, CssLength& out);
+  static uint32_t selectorHash(std::string_view selector);
+  static uint32_t selectorSecondaryHash(std::string_view selector);
+  bool lookupRule(std::string_view selector, CssStyle& outStyle) const;
+  bool lookupArenaRule(std::string_view selector, CssStyle& outStyle) const;
+  bool readRuleFromDiskAtOffset(uint32_t ruleOffset, std::string_view selector, CssStyle& outStyle) const;
+  static bool readCssStylePayload(FsFile& file, CssStyle& style);
+  bool writeFontFaces(HalFile& file) const;
+  static bool readFontFaces(HalFile& file, std::vector<CssFontFace>* out = nullptr);
+  static bool writeCssStylePayload(FsFile& file, const CssStyle& style);
 };

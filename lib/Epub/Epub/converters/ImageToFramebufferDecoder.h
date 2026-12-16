@@ -17,16 +17,13 @@ struct RenderConfig {
   int maxWidth, maxHeight;
   bool useGrayscale = true;
   bool useDithering = true;
+  // For inline EPUB B&W/Night, quantize resized luminance straight to black/white.
+  bool finalMonochrome = false;
   bool performanceMode = false;
-  bool useExactDimensions = false;  // If true, use maxWidth/maxHeight as exact output size (no recalculation)
-  float sourceCropX = 0.0f;         // Fraction cropped equally from the left and right edges
-  float sourceCropY = 0.0f;         // Fraction cropped equally from the top and bottom edges
-  bool cacheOnly = false;           // Decode to SD without touching the visible page buffer.
-  bool (*continueWork)(void*) = nullptr;
-  void* workContext = nullptr;
-  bool shouldContinue() const { return !continueWork || continueWork(workContext); }
-  bool preserveAlpha = false;  // Skip transparent pixels instead of compositing them against white
-  std::string cachePath;       // If non-empty, decoder will write pixel cache to this path
+  bool useExactDimensions = false;      // If true, use maxWidth/maxHeight as exact output size (no recalculation)
+  const uint8_t* sourceData = nullptr;  // borrowed only for this decode
+  size_t sourceSize = 0;
+  std::string cachePath;  // If non-empty, decoder will write pixel cache to this path
 };
 
 class ImageToFramebufferDecoder {
@@ -39,26 +36,19 @@ class ImageToFramebufferDecoder {
 
   virtual const char* getFormatName() const = 0;
 
-  // Call from per-row/per-MCU decode callbacks (free functions, hence public):
-  // yields one tick at most every 250 ms so multi-second decodes keep the idle
-  // task (and its watchdog) fed. `lastYieldMs` is caller-held state,
-  // initialized to the decode start time.
+  // Decode callbacks can run for seconds on large, valid source images. Yield
+  // occasionally so the watchdog's idle task can run without changing limits.
   static void yieldDuringDecode(uint32_t& lastYieldMs);
 
-  // Validate decoder/header dimensions before narrowing them into the layout
-  // representation. Shared by header probing and decoder fallbacks.
-  static bool validateAndStoreDimensions(int64_t width, int64_t height, ImageDimensions& out, const char* format);
-
  protected:
-  // Size validation helpers. The cap bounds decode TIME, not memory: both decoders
-  // stream (JPEG in MCU bands at 1/2..1/8 coarse scale, PNG scanline-by-scanline
-  // with its own width-based row-buffer guard), so RAM never scales with source
-  // area. 8 MP admits real-world ebook covers (KDP recommends 1600x2560 and
-  // 2000x3000) while keeping a worst-case single decode in single-digit seconds;
-  // the row callbacks yield periodically so a long decode cannot starve the idle
-  // task's watchdog.
-  static constexpr int64_t MAX_SOURCE_DIMENSION = INT16_MAX;
-  static constexpr int64_t MAX_SOURCE_PIXELS = 8388608;  // 8 MP (e.g. 2048 * 4096)
+  // Size validation helpers
+  static constexpr int MAX_SOURCE_WIDTH = 2048;
+  // JPEGDEC streams scaled MCU blocks, so moderately wider JPEG sources are
+  // safe as long as the total-pixel and heap guards still pass.
+  static constexpr int MAX_JPEG_SOURCE_WIDTH = 4096;
+  static constexpr int MAX_SOURCE_HEIGHT = 3072;
+  static constexpr int64_t MAX_SOURCE_PIXELS = 2048LL * 3072LL;
 
+  bool validateImageDimensions(int width, int height, const std::string& format, int maxSourceWidth = MAX_SOURCE_WIDTH);
   void warnUnsupportedFeature(const std::string& feature, const std::string& imagePath);
 };

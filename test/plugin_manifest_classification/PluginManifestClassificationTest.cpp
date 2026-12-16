@@ -2,6 +2,24 @@
 
 #include "util/PluginLocations.h"
 
+TEST(PluginManifestClassification, InstallingMarkerQuarantinesOtherwiseValidPlugins) {
+  EXPECT_TRUE(PluginLocations::isDiscoverableEntry(false, false, true, false));
+  EXPECT_TRUE(PluginLocations::isDiscoverableEntry(false, true, false, false));
+  EXPECT_TRUE(PluginLocations::isDiscoverableEntry(false, false, false, true));
+  EXPECT_FALSE(PluginLocations::isDiscoverableEntry(true, true, true, true));
+  EXPECT_FALSE(PluginLocations::isDiscoverableEntry(false, false, false, false));
+}
+
+TEST(PluginManifestClassification, DirectPluginBundlesMayReuseInstalledRoot) {
+  EXPECT_TRUE(PluginLocations::shouldReuseInstalledBundleDir("/.crosspoint/plugins", "foo"));
+  EXPECT_TRUE(PluginLocations::shouldReuseInstalledBundleDir("/plugins", "foo"));
+  EXPECT_TRUE(PluginLocations::shouldReuseInstalledBundleDir("/.plugins", "foo"));
+
+  EXPECT_FALSE(PluginLocations::shouldReuseInstalledBundleDir("/downloads", "foo"));
+  EXPECT_FALSE(PluginLocations::shouldReuseInstalledBundleDir("/.crosspoint/plugins", "foo/assets"));
+  EXPECT_FALSE(PluginLocations::shouldReuseInstalledBundleDir("/.crosspoint/plugins", ""));
+}
+
 TEST(PluginManifestClassification, BrowseUrlIsCatalog) {
   EXPECT_EQ(PluginLocations::classifyDeviceManifest(true, false), PluginLocations::DeviceKind::Catalog);
   EXPECT_EQ(PluginLocations::classifyDeviceManifest(true, true), PluginLocations::DeviceKind::Catalog);
@@ -13,28 +31,6 @@ TEST(PluginManifestClassification, EventsWithoutBrowseAreBackgroundOnly) {
 
 TEST(PluginManifestClassification, EmptyDeviceManifestIsNotOpenable) {
   EXPECT_EQ(PluginLocations::classifyDeviceManifest(false, false), PluginLocations::DeviceKind::None);
-}
-
-TEST(PluginManifestClassification, BackgroundManifestWithReadmeOpensInfo) {
-  EXPECT_EQ(PluginLocations::pickerAction(PluginLocations::DeviceKind::Background, true),
-            PluginLocations::PickerAction::Readme);
-}
-
-TEST(PluginManifestClassification, BackgroundManifestWithoutReadmeStaysInPicker) {
-  EXPECT_EQ(PluginLocations::pickerAction(PluginLocations::DeviceKind::Background, false),
-            PluginLocations::PickerAction::None);
-}
-
-TEST(PluginManifestClassification, WebOnlyPluginWithReadmeOpensInfo) {
-  EXPECT_EQ(PluginLocations::pickerAction(PluginLocations::DeviceKind::None, true),
-            PluginLocations::PickerAction::Readme);
-  EXPECT_EQ(PluginLocations::pickerAction(PluginLocations::DeviceKind::None, false),
-            PluginLocations::PickerAction::None);
-}
-
-TEST(PluginManifestClassification, CatalogOpensEvenWithReadme) {
-  EXPECT_EQ(PluginLocations::pickerAction(PluginLocations::DeviceKind::Catalog, true),
-            PluginLocations::PickerAction::Catalog);
 }
 
 TEST(PluginManifestClassification, OnlyANewerCatalogVersionIsAnUpdate) {
@@ -57,30 +53,9 @@ TEST(PluginManifestClassification, VersionsMustBeExactlyThreeDigitComponents) {
   EXPECT_TRUE(PluginLocations::isNewerVersion("4294967295.0.0", "1.0.0"));  // UINT32_MAX still fits
 }
 
-TEST(PluginManifestClassification, AdvertisesTheCatalogContractPluginHubReads) {
-  // plugin.js reads these three values from /api/status and refuses plugins
-  // whose compatibility it cannot verify: family and capabilities are strings
-  // (capabilities comma-separated), the API level an integer.
-  EXPECT_STREQ(PluginLocations::FIRMWARE_FAMILY, "crosspoint");
-  EXPECT_GE(PluginLocations::PLUGIN_API, 1);
-  const std::string caps = std::string(",") + PluginLocations::PLUGIN_CAPABILITIES + ",";
-  for (const char* implemented : {"catalog.lists", "catalog.notices", "catalog.bundle_install",
-                                  "catalog.version_tracking"}) {
-    EXPECT_NE(caps.find(std::string(",") + implemented + ","), std::string::npos) << implemented;
-  }
-  // Not implemented by the on-device catalog: must not be promised.
-  for (const char* missing : {"catalog.compatibility", "catalog.item_details"}) {
-    EXPECT_EQ(caps.find(std::string(",") + missing + ","), std::string::npos) << missing;
-  }
-  EXPECT_EQ(caps.find(' '), std::string::npos);
-}
-
-TEST(PluginManifestClassification, HubBootstrapPointsAtTheHubRepositoryOverHttps) {
-  EXPECT_STREQ(PluginLocations::HUB_NAME, "pluginhub");
-  const std::string url = PluginLocations::HUB_BOOTSTRAP_URL;
-  EXPECT_EQ(url.rfind("https://raw.githubusercontent.com/crosspoint-reader/crosspoint-plugin-hub/", 0), 0u);
-  EXPECT_NE(url.find("bootstrap-catalog.json"), std::string::npos);
-  // A dot-leading name is skipped by discovery's hidden-folder rule too, so an
-  // install marker can never be mistaken for a plugin folder name.
-  EXPECT_EQ(PluginLocations::INSTALLING_MARKER[0], '.');
+TEST(PluginManifestClassification, RejectsTraversalAndFatAliases) {
+  for (const auto* name : {"", ".", "..", "../wifi", "a/b", "a\\b", " space", "space ", "name.", "ABCDEF~1"})
+    EXPECT_FALSE(PluginLocations::validName(name)) << name;
+  EXPECT_TRUE(PluginLocations::validName("my-plugin"));
+  EXPECT_FALSE(PluginLocations::validName(std::string(81, 'a')));
 }

@@ -4,8 +4,8 @@ add_executable(StreamingJsonParserTest
 )
 
 target_include_directories(StreamingJsonParserTest PRIVATE
-  ${REPO_ROOT}/lib/JsonParser
   ${REPO_ROOT}/freeink-sdk/libs/network/JsonSax/include
+  ${REPO_ROOT}/lib/JsonParser
 )
 
 target_link_libraries(StreamingJsonParserTest PRIVATE

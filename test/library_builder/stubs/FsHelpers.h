@@ -1,17 +1,15 @@
 #pragma once
 
-#include <ContentVisibility.h>
-
-#include <cstring>
 #include <string>
 
+#include "HalStorage.h"
+
 namespace FsHelpers {
-inline bool checkFileExtension(const std::string& path, const char* extension) {
-  return path.size() >= std::strlen(extension) &&
-         content::asciiEqual(std::string_view(path).substr(path.size() - std::strlen(extension)), extension);
-}
+inline bool checkFileExtension(const std::string& path, const char* extension) { return path.ends_with(extension); }
 inline bool hasEpubExtension(const std::string& path) { return checkFileExtension(path, ".epub"); }
-inline bool hasXtcExtension(const std::string& path) {
-  return checkFileExtension(path, ".xtc") || checkFileExtension(path, ".xtch");
+inline bool hasXtcExtension(const std::string& path) { return checkFileExtension(path, ".xtc"); }
+inline bool hasTxtExtension(const std::string& path) { return checkFileExtension(path, ".txt"); }
+inline bool directoryIterationFailed(const HalFile& directory) {
+  return directory.allocationFailed() || directory.iterationFailed();
 }
 }  // namespace FsHelpers

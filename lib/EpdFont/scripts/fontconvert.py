@@ -20,10 +20,13 @@ parser.add_argument("size", type=int, help="font size to use.")
 parser.add_argument("fontstack", action="store", nargs='+', help="list of font files, ordered by descending priority.")
 parser.add_argument("--2bit", dest="is2Bit", action="store_true", help="generate 2-bit greyscale bitmap instead of 1-bit black and white.")
 parser.add_argument("--additional-intervals", dest="additional_intervals", action="append", help="Additional code point intervals to export as min,max. This argument can be repeated.")
+parser.add_argument("--font-include-intervals", dest="font_include_intervals", action="append", help="Restrict a font-stack entry to specific intervals. Format: faceIndex:min,max . This argument can be repeated.")
 parser.add_argument("--compress", dest="compress", action="store_true", help="Compress glyph bitmaps using DEFLATE with group-based compression.")
-parser.add_argument("--zopfli", dest="zopfli", action="store_true", help="Use Zopfli for the DEFLATE backend instead of zlib. Produces standard raw-DEFLATE streams (decoded unchanged by the on-device uzlib inflater), typically a few percent smaller than zlib -9, at the cost of much slower compression. Requires --compress and the 'zopfli' package.")
+parser.add_argument("--zopfli", dest="zopfli", action="store_true", help="Use Zopfli for the DEFLATE backend instead of zlib. Produces standard raw-DEFLATE streams, at the cost of slower generation. Requires --compress and the 'zopfli' package.")
 parser.add_argument("--force-autohint", dest="force_autohint", action="store_true", help="Force FreeType auto-hinter instead of native font hinting. Improves stem width consistency for fonts with weak or no native TrueType hints.")
 parser.add_argument("--pnum", dest="pnum", action="store_true", help="Use proportional numerals (pnum OpenType feature) instead of default tabular figures. Reduces visual gaps between digits in running prose.")
+parser.add_argument("--darken-aa", dest="darken_aa", action="store_true", help="Use darker 2-bit anti-aliasing thresholds for reader fonts.")
+parser.add_argument("--no-default-intervals", action="store_true", help="Export only explicitly requested intervals, without default characters or controls.")
 args = parser.parse_args()
 
 import freetype
@@ -35,7 +38,8 @@ font_stack = [freetype.Face(f) for f in args.fontstack]
 is2Bit = args.is2Bit
 size = args.size
 font_name = args.name
-load_flags = freetype.FT_LOAD_RENDER
+aa_thresholds = (3, 6, 10) if args.darken_aa else (4, 8, 12)
+load_flags = freetype.FT_LOAD_RENDER | freetype.FT_LOAD_NO_BITMAP
 if args.force_autohint:
     load_flags |= freetype.FT_LOAD_FORCE_AUTOHINT
 
@@ -51,9 +55,6 @@ intervals = [
     ### Latin Extended-A ###
     # Eastern European and Baltic languages
     (0x0100, 0x017F),
-    ### Latin Extended-B (Azerbaijani) ###
-    # Schwa and turned e used by Azerbaijani Ə/ə
-    (0x018F, 0x018F),
     ### Latin Extended-B (Vietnamese subset only) ###
     # Only Ơ/ơ (U+01A0-01A1), Ư/ư (U+01AF-01B0) for Vietnamese
     (0x01A0, 0x01A1),
@@ -62,7 +63,6 @@ intervals = [
     # Croatian digraphs (DŽ/Lj/Nj), Pinyin caron variants,
     # European diacritical variants, Romanian (Ș/ș/Ț/ț)
     (0x01C4, 0x021F),
-    (0x0259, 0x0259),
     ### Vietnamese Extended ###
     # All precomposed Vietnamese characters with tone marks
     # Ả Ấ Ầ Ẩ Ẫ Ậ Ắ Ằ Ẳ Ẵ Ặ Ẹ Ẻ Ẽ Ế Ề Ể Ễ Ệ Ỉ Ị Ọ Ỏ Ố Ồ Ổ Ỗ Ộ Ớ Ờ Ở Ỡ Ợ Ụ Ủ Ứ Ừ Ử Ữ Ự Ỳ Ỵ Ỷ Ỹ
@@ -140,9 +140,48 @@ intervals = [
     (0xFFFD, 0xFFFD),
 ]
 
+# Keep common non-rendering controls/format marks present but invisible when a
+# requested interval includes them. Some source fonts expose cmap entries for
+# these, often with blank glyphs; generating our own zero-width glyph keeps the
+# output consistent and avoids showing U+FFFD for text cleanup artifacts.
+SYNTHETIC_BLANK_CODEPOINT_RANGES = (
+    (0x0000, 0x001F),  # C0 controls
+    (0x007F, 0x009F),  # DEL + C1 controls / mis-decoded Windows-1252 bytes
+    (0x00AD, 0x00AD),  # soft hyphen
+    (0x034F, 0x034F),  # combining grapheme joiner
+    (0x061C, 0x061C),  # Arabic letter mark
+    (0x180B, 0x180F),  # Mongolian variation selectors / separator
+    (0x200B, 0x200F),  # zero-width and bidi marks
+    (0x202A, 0x202E),  # bidi embedding/override marks
+    (0x2060, 0x2064),  # word joiner / invisible operators
+    (0x2066, 0x206F),  # bidi isolates / invisible controls
+    (0xFE00, 0xFE0F),  # variation selectors
+    (0xFEFF, 0xFEFF),  # zero-width no-break space / BOM
+)
+
+
+def is_synthetic_blank_codepoint(code_point: int) -> bool:
+    return any(start <= code_point <= end for start, end in SYNTHETIC_BLANK_CODEPOINT_RANGES)
+
 add_ints = []
 if args.additional_intervals:
     add_ints = [tuple([int(n, base=0) for n in i.split(",")]) for i in args.additional_intervals]
+
+font_include_intervals = {}
+if args.font_include_intervals:
+    for spec in args.font_include_intervals:
+        face_str, interval_str = spec.split(":", 1)
+        face_idx = int(face_str, base=0)
+        interval = tuple(int(n, base=0) for n in interval_str.split(","))
+        if face_idx < 0 or face_idx >= len(font_stack):
+            raise ValueError(f"font-include-intervals face index out of range: {spec}")
+        font_include_intervals.setdefault(face_idx, []).append(interval)
+
+def code_point_in_intervals(code_point, cp_intervals):
+    for i_start, i_end in cp_intervals:
+        if i_start <= code_point <= i_end:
+            return True
+    return False
 
 def norm_floor(val):
     return int(math.floor(val / (1 << 6)))
@@ -178,18 +217,7 @@ def fp4_from_design_units(du, scale):
     return max(-128, min(127, raw))
 
 def deflate_raw(data):
-    """Raw-DEFLATE compress `data` (no zlib/gzip wrapper), decodable on-device by uzlib via
-    inflate(wbits=-15). Uses Zopfli when --zopfli is set, else zlib -9.
-
-    Zopfli is a drop-in stronger DEFLATE encoder: the output is an ordinary DEFLATE stream, so
-    nothing on the device changes -- the same inflater decodes it at the same speed. It is only
-    much slower to compress, which is free here because this runs at font-generation time.
-
-    Zopfli's Python binding emits zlib-wrapped output, so strip the 2-byte header and 4-byte
-    adler32 trailer to recover the raw block. The round-trip check guards that wrapper format --
-    raised rather than asserted, because `python -O` strips asserts and this one decides whether
-    the font data we emit is decodable at all.
-    """
+    """Return a raw-DEFLATE stream, optionally encoded with Zopfli."""
     if args.zopfli:
         import zopfli.zlib
         wrapped = zopfli.zlib.compress(bytes(data))
@@ -199,7 +227,6 @@ def deflate_raw(data):
         return raw
     compressor = zlib.compressobj(level=9, wbits=-15)
     return compressor.compress(bytes(data)) + compressor.flush()
-
 
 def chunks(l, n):
     for i in range(0, len(l), n):
@@ -263,6 +290,10 @@ if args.pnum:
 def load_glyph(code_point):
     face_index = 0
     while face_index < len(font_stack):
+        allowed_intervals = font_include_intervals.get(face_index)
+        if allowed_intervals and not code_point_in_intervals(code_point, allowed_intervals):
+            face_index += 1
+            continue
         face = font_stack[face_index]
         glyph_index = pnum_glyph_overrides.get((face_index, code_point))
         if glyph_index is None:
@@ -273,7 +304,7 @@ def load_glyph(code_point):
         face_index += 1
     return None
 
-unmerged_intervals = sorted(intervals + add_ints)
+unmerged_intervals = sorted(([] if args.no_default_intervals else intervals) + add_ints)
 intervals = []
 unvalidated_intervals = []
 for i_start, i_end in unmerged_intervals:
@@ -286,7 +317,7 @@ for i_start, i_end in unvalidated_intervals:
     start = i_start
     for code_point in range(i_start, i_end + 1):
         face = load_glyph(code_point)
-        if face is None:
+        if face is None and not is_synthetic_blank_codepoint(code_point):
             if start < code_point:
                 intervals.append((start, code_point - 1))
             start = code_point + 1
@@ -301,7 +332,35 @@ all_glyphs = []
 
 for i_start, i_end in intervals:
     for code_point in range(i_start, i_end + 1):
+        if is_synthetic_blank_codepoint(code_point):
+            glyph = GlyphProps(
+                width = 0,
+                height = 0,
+                advance_x = 0,
+                left = 0,
+                top = 0,
+                data_length = 0,
+                data_offset = total_size,
+                code_point = code_point,
+            )
+            all_glyphs.append((glyph, b''))
+            continue
+
         face = load_glyph(code_point)
+        if face is None:
+            glyph = GlyphProps(
+                width = 0,
+                height = 0,
+                advance_x = 0,
+                left = 0,
+                top = 0,
+                data_length = 0,
+                data_offset = total_size,
+                code_point = code_point,
+            )
+            all_glyphs.append((glyph, b''))
+            continue
+
         bitmap = face.glyph.bitmap
 
         # Build out 4-bit greyscale bitmap
@@ -322,7 +381,8 @@ for i_start, i_end in intervals:
                 px = 0
 
         if is2Bit:
-            # 0-3 white, 4-7 light grey, 8-11 dark grey, 12-15 black
+            # Default: 0-3 white, 4-7 light grey, 8-11 dark grey, 12-15 black.
+            # --darken-aa lowers the cutoffs to push edge pixels one shade darker.
             # Downsample to 2-bit bitmap
             pixels2b = []
             px = 0
@@ -333,11 +393,11 @@ for i_start, i_end in intervals:
                     bm = pixels4g[y * pitch + (x // 2)]
                     bm = (bm >> ((x % 2) * 4)) & 0xF
 
-                    if bm >= 12:
+                    if bm >= aa_thresholds[2]:
                         px += 3
-                    elif bm >= 8:
+                    elif bm >= aa_thresholds[1]:
                         px += 2
-                    elif bm >= 4:
+                    elif bm >= aa_thresholds[0]:
                         px += 1
 
                     if (y * bitmap.width + x) % 4 == 3:
@@ -346,6 +406,16 @@ for i_start, i_end in intervals:
             if (bitmap.width * bitmap.rows) % 4 != 0:
                 px = px << (4 - (bitmap.width * bitmap.rows) % 4) * 2
                 pixels2b.append(px)
+
+            # for y in range(bitmap.rows):
+            #     line = ''
+            #     for x in range(bitmap.width):
+            #         pixelPosition = y * bitmap.width + x
+            #         byte = pixels2b[pixelPosition // 4]
+            #         bit_index = (3 - (pixelPosition % 4)) * 2
+            #         line += '#' if ((byte >> bit_index) & 3) > 0 else '.'
+            #     print(line)
+            # print('')
         else:
             # Downsample to 1-bit bitmap - treat any 2+ as black
             pixelsbw = []
@@ -363,6 +433,16 @@ for i_start, i_end in intervals:
             if (bitmap.width * bitmap.rows) % 8 != 0:
                 px = px << (8 - (bitmap.width * bitmap.rows) % 8)
                 pixelsbw.append(px)
+
+            # for y in range(bitmap.rows):
+            #     line = ''
+            #     for x in range(bitmap.width):
+            #         pixelPosition = y * bitmap.width + x
+            #         byte = pixelsbw[pixelPosition // 8]
+            #         bit_index = 7 - (pixelPosition % 8)
+            #         line += '#' if (byte >> bit_index) & 1 else '.'
+            #     print(line)
+            # print('')
 
         pixels = pixels2b if is2Bit else pixelsbw
 
@@ -863,7 +943,7 @@ if compress:
                 f"Glyph {i} (code point U+{props.code_point:04X}) byte-aligned size "
                 f"{glyph_aligned_size} exceeds GROUP_MAX_UNCOMPRESSED_BYTES="
                 f"{GROUP_MAX_UNCOMPRESSED_BYTES}. Consider: (1) increasing GROUP_MAX_UNCOMPRESSED_BYTES, "
-                f"(2) reducing font size, or (3) excluding this codepoint."  
+                f"(2) reducing font size, or (3) excluding this codepoint."
             )
         size_overflow = group_uncompressed + glyph_aligned_size > GROUP_MAX_UNCOMPRESSED_BYTES
 
@@ -971,11 +1051,6 @@ if compress:
     print("};\n")
 
 if kern_map:
-    # Split class maps: codepoints in one array, class IDs in a parallel one. Same 3 bytes per
-    # entry as the packed EpdKernClassEntry, but the binary search only reads codepoints, so
-    # keeping the payload out of the searched array shrinks its footprint by a third and makes
-    # every read naturally aligned. Measured -13 to -14% on the class lookup, which is ~96% of
-    # getKerning(). SD-card fonts keep the packed form because .cpfont maps it in place.
     for side, entries in (("Left", kern_left_classes), ("Right", kern_right_classes)):
         print(f"static const uint16_t {font_name}Kern{side}Codepoints[] = {{")
         for chunk in chunks([cp for cp, _ in entries], 12):
@@ -986,28 +1061,22 @@ if kern_map:
             print("    " + ", ".join(f"{cls:3d}" for cls in chunk) + ",")
         print("};\n")
 
-    # Sparse (CSR) kerning. The dense leftClass x rightClass matrix is overwhelmingly zero --
-    # measured 86.6% across the built-in set -- so storing only the non-zero entries is roughly a
-    # quarter of the size. Values are unchanged, so nothing repaginates. SD-card fonts still emit
-    # the dense matrix (fontconvert_sdcard.py): .cpfont maps it in place.
     row_offsets = []
     sparse_cols = []
     sparse_vals = []
     for row in range(kern_left_class_count):
         row_offsets.append(len(sparse_cols))
         row_start = row * kern_right_class_count
-        row_vals = kern_matrix[row_start:row_start + kern_right_class_count]
-        for col, v in enumerate(row_vals):
-            if v != 0:
+        for col, value in enumerate(kern_matrix[row_start:row_start + kern_right_class_count]):
+            if value != 0:
                 sparse_cols.append(col)
-                sparse_vals.append(v)
+                sparse_vals.append(value)
     row_offsets.append(len(sparse_cols))
     if len(sparse_cols) > 0xFFFF:
-        print(f"Error: {len(sparse_cols)} kern entries exceed the uint16 row-offset range", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError(f"{len(sparse_cols)} kern entries exceed the uint16 row-offset range")
     if kern_right_class_count > 256:
-        print(f"Error: {kern_right_class_count} right classes exceed the uint8 column range", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError(f"{kern_right_class_count} right classes exceed the uint8 column range")
+
     dense_bytes = kern_left_class_count * kern_right_class_count
     sparse_bytes = len(row_offsets) * 2 + len(sparse_cols) * 2
     print(f"// Kerning: {len(sparse_cols)} of {dense_bytes} entries non-zero "
@@ -1016,17 +1085,15 @@ if kern_map:
 
     print(f"static const uint16_t {font_name}KernRowOffsets[] = {{")
     for chunk in chunks(row_offsets, 16):
-        print("    " + ", ".join(f"{v:5d}" for v in chunk) + ",")
+        print("    " + ", ".join(f"{value:5d}" for value in chunk) + ",")
     print("};\n")
-
     print(f"static const uint8_t {font_name}KernSparseCols[] = {{")
     for chunk in chunks(sparse_cols, 16):
-        print("    " + ", ".join(f"{v:3d}" for v in chunk) + ",")
+        print("    " + ", ".join(f"{value:3d}" for value in chunk) + ",")
     print("};\n")
-
     print(f"static const int8_t {font_name}KernSparseValues[] = {{")
     for chunk in chunks(sparse_vals, 16):
-        print("    " + ", ".join(f"{v:4d}" for v in chunk) + ",")
+        print("    " + ", ".join(f"{value:4d}" for value in chunk) + ",")
     print("};\n")
 
 if ligature_pairs:
@@ -1035,14 +1102,14 @@ if ligature_pairs:
         print(f"    {{ 0x{packed_pair:08X}, 0x{lig_cp:04X} }}, // {cp_label(packed_pair >> 16)} {cp_label(packed_pair & 0xFFFF)} -> {cp_label(lig_cp)}")
     print("};\n")
 
-print(f"static const EpdFontData {font_name} = {{")
+print(f"static constexpr EpdFontData {font_name} = {{")
 print(f"    {font_name}Bitmaps,")
 print(f"    {font_name}Glyphs,")
 print(f"    {font_name}Intervals,")
 print(f"    {len(intervals)},")
-print(f"    {norm_ceil(face.size.height)},")
-print(f"    {norm_ceil(face.size.ascender)},")
-print(f"    {norm_floor(face.size.descender)},")
+print(f"    {norm_ceil(font_stack[0].size.height)},")
+print(f"    {norm_ceil(font_stack[0].size.ascender)},")
+print(f"    {norm_floor(font_stack[0].size.descender)},")
 print(f"    {'true' if is2Bit else 'false'},")
 if compress:
     print(f"    {font_name}Groups,")
@@ -1053,13 +1120,13 @@ else:
 # glyphToGroup (not used for script-grouped fonts)
 print("    nullptr,")
 if kern_map:
-    print("    nullptr,  // kernLeftClasses: built-in fonts use the split arrays below")
+    print("    nullptr,  // kernLeftClasses: built-in fonts use split arrays")
     print("    nullptr,  // kernRightClasses")
     print(f"    {font_name}KernLeftCodepoints,")
     print(f"    {font_name}KernLeftClassIds,")
     print(f"    {font_name}KernRightCodepoints,")
     print(f"    {font_name}KernRightClassIds,")
-    print("    nullptr,  // kernMatrix: built-in fonts use the sparse form below")
+    print("    nullptr,  // kernMatrix: built-in fonts use sparse rows")
     print(f"    {font_name}KernRowOffsets,")
     print(f"    {font_name}KernSparseCols,")
     print(f"    {font_name}KernSparseValues,")

@@ -11,8 +11,10 @@
 //   header        64 bytes of struct, padded to 512
 //   folders       F variable-length records; the id of a folder IS its ordinal
 //   records       N x exactly 128 bytes, in folded-title order
-//   permutations  authorOrder[N] then arrivalOrder[N], both u16
-//   names         path hash, filename, display author, title, and source author blobs
+//   permutations  authorOrder[N], firstNameOrder[N], arrivalOrder[N],
+//                 seriesOrder[N], genreOrder[N], all u16; creationTime[N], u32
+//   names         path hash, filename, author, title, source author, series, genre,
+//                 series-position blobs
 //
 // The fixed 128-byte record stride is the load-bearing choice: record k lives at
 // recordStart + 128k, so paging is O(1) in every sort order with no offset
@@ -22,28 +24,27 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace library {
 
 inline constexpr char CLIX_MAGIC[4] = {'C', 'L', 'X', '1'};
-// Bumping this is the whole migration: an index from an older version fails
-// validation and is rebuilt. Version 3 is accepted only for reconciliation.
-inline constexpr uint8_t CLIX_FORMAT_VERSION = 5;
-inline constexpr uint8_t CLIX_TEXT_TITLE_VERSION = 1;
+// Compatible older and development layouts are accepted only for reconciliation during a rebuild.
+inline constexpr uint8_t CLIX_FORMAT_VERSION = 9;  // Exclude root resource directories; layout unchanged.
+inline constexpr uint32_t CLIX_UNKNOWN_SERIES_POSITION = 0xFFFFFFFFu;
 
 // Bump when the fold or a permutation's sort key changes.
 // Forces fold and ranks to be rebuilt while firstSeen values are preserved, so
 // arrival history survives.
-inline constexpr uint8_t CLIX_FOLD_VERSION = 5;
+inline constexpr uint8_t CLIX_FOLD_VERSION = 3;
 
 inline constexpr uint32_t CLIX_ALIGN = 512;
 inline constexpr size_t CLIX_FOLD_BYTES = 96;
 inline constexpr size_t CLIX_AUTHOR_KEY_BYTES = 12;
 
 // A 2000-book card already produces a 429 KiB index. This hard bound keeps every
-// record count and permutation ordinal representable by uint16_t.
-inline constexpr uint16_t CLIX_MAX_RECORDS = 4096;
+// record count and permutation ordinal representable by uint16_t, below both the
+// 0xFFFF "no such row" sentinel and the builder's FIRST_SEEN_UNRESOLVED marker.
+inline constexpr uint16_t CLIX_MAX_RECORDS = 32767;
 
 // Complete-path fingerprint stored in front of every record's name blob.
 // Shared by the builder's reconciliation and the browser's recent-book lookup,
@@ -60,6 +61,7 @@ inline uint64_t clixPathHash(const char* data, const size_t len) {
 enum ClixFlags : uint8_t {
   CLIX_FLAG_RANKS_DEGRADED = 1 << 0,
   CLIX_FLAG_DEDUP_DEGRADED = 1 << 1,
+  CLIX_FLAG_ARRIVAL_DEGRADED = 1 << 2,
 };
 
 enum ClixMetadataStatus : uint8_t {
@@ -89,7 +91,6 @@ struct ClixHeader {
   // Expected total file size. Comparing it with the real size is a free
   // truncation guard: a build interrupted by a power cut cannot pass.
   uint32_t selfSize;
-  // reserved[0] records the root-content visibility policy; old indexes use 0.
   uint8_t reserved[20];
 };
 static_assert(sizeof(ClixHeader) == 64, "ClixHeader must be exactly 64 bytes");
@@ -117,28 +118,6 @@ static_assert(sizeof(ClixFolderHeader) == 1, "ClixFolderHeader must be 1 byte");
 
 #pragma pack(pop)
 
-struct CardSignature {
-  uint64_t mixed = 0, sum = 0;
-  uint16_t count = 0;
-  void add(uint64_t path, uint32_t size) {
-    const uint64_t key = (path ^ (uint64_t(size) * 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
-    mixed ^= key;
-    sum += key;
-    ++count;
-  }
-};
-inline void storeCardSignature(ClixHeader& header, const CardSignature& value) {
-  header.reserved[1] = 1;
-  std::memcpy(header.reserved + 2, &value.mixed, sizeof(value.mixed));
-  std::memcpy(header.reserved + 10, &value.sum, sizeof(value.sum));
-}
-inline bool matchesCardSignature(const ClixHeader& header, const CardSignature& value) {
-  uint64_t mixed = 0, sum = 0;
-  std::memcpy(&mixed, header.reserved + 2, sizeof(mixed));
-  std::memcpy(&sum, header.reserved + 10, sizeof(sum));
-  return header.reserved[1] == 1 && header.bookCount == value.count && mixed == value.mixed && sum == value.sum;
-}
-
 inline uint32_t alignUp(const uint32_t value) { return (value + CLIX_ALIGN - 1) / CLIX_ALIGN * CLIX_ALIGN; }
 
 // Fill in every offset and the expected file size from the counts alone, so the
@@ -148,8 +127,10 @@ inline void layoutSections(ClixHeader& h, const uint32_t folderBytes, const uint
   h.folderLen = folderBytes;
   h.recordStart = alignUp(h.folderStart + folderBytes);
   h.permStart = alignUp(h.recordStart + static_cast<uint32_t>(h.bookCount) * sizeof(ClixRecord));
-  h.nameStart =
-      alignUp(h.permStart + static_cast<uint32_t>(h.bookCount) * (h.formatVersion == 3 ? 2u : 5u) * sizeof(uint16_t));
+  const uint32_t permutationCount = h.formatVersion >= 4 ? 5u : 3u;
+  const uint32_t creationTimeBytes = h.formatVersion >= 5 ? static_cast<uint32_t>(h.bookCount) * sizeof(uint32_t) : 0u;
+  h.nameStart = alignUp(h.permStart + static_cast<uint32_t>(h.bookCount) * permutationCount * sizeof(uint16_t) +
+                        creationTimeBytes);
   h.nameLen = nameBytes;
   h.selfSize = h.nameStart + nameBytes;
 }
@@ -160,8 +141,21 @@ inline uint32_t recordOffset(const ClixHeader& h, const uint16_t ordinal) {
 inline uint32_t authorOrderOffset(const ClixHeader& h, const uint16_t k) {
   return h.permStart + static_cast<uint32_t>(k) * sizeof(uint16_t);
 }
-inline uint32_t arrivalOrderOffset(const ClixHeader& h, const uint16_t k) {
+inline uint32_t firstNameOrderOffset(const ClixHeader& h, const uint16_t k) {
   return h.permStart + (static_cast<uint32_t>(h.bookCount) + k) * sizeof(uint16_t);
+}
+inline uint32_t arrivalOrderOffset(const ClixHeader& h, const uint16_t k) {
+  return h.permStart + (static_cast<uint32_t>(h.bookCount) * 2u + k) * sizeof(uint16_t);
+}
+inline uint32_t seriesOrderOffset(const ClixHeader& h, const uint16_t k) {
+  return h.permStart + (static_cast<uint32_t>(h.bookCount) * 3u + k) * sizeof(uint16_t);
+}
+inline uint32_t genreOrderOffset(const ClixHeader& h, const uint16_t k) {
+  return h.permStart + (static_cast<uint32_t>(h.bookCount) * 4u + k) * sizeof(uint16_t);
+}
+inline uint32_t creationTimeOffset(const ClixHeader& h, const uint16_t k) {
+  return h.permStart + static_cast<uint32_t>(h.bookCount) * 5u * sizeof(uint16_t) +
+         static_cast<uint32_t>(k) * sizeof(uint32_t);
 }
 
 // Why a loaded index was rejected. Reported rather than swallowed so a rebuild
@@ -180,11 +174,15 @@ enum class ClixValidity : uint8_t {
 // Validate a header against the real file size. Cheap enough to run on the one
 // sector already read, and strict enough that nothing downstream has to
 // re-check bounds.
-inline ClixValidity validateHeaderStructure(const ClixHeader& h, const uint64_t actualFileSize) {
+inline ClixValidity validateHeaderStructure(const ClixHeader& h, const uint64_t actualFileSize,
+                                            const bool acceptPrevious = false) {
   for (size_t i = 0; i < sizeof(CLIX_MAGIC); i++) {
     if (h.magic[i] != CLIX_MAGIC[i]) return ClixValidity::BadMagic;
   }
-  if (h.formatVersion != CLIX_FORMAT_VERSION && h.formatVersion != 4 && h.formatVersion != 3)
+  if (h.formatVersion != CLIX_FORMAT_VERSION &&
+      !(acceptPrevious &&
+        (h.formatVersion == 2 || h.formatVersion == 3 || h.formatVersion == 4 || h.formatVersion == 5 ||
+         h.formatVersion == 6 || h.formatVersion == 7 || h.formatVersion == 8)))
     return ClixValidity::UnknownFormatVersion;
   if (h.bookCount > CLIX_MAX_RECORDS) return ClixValidity::CountOutOfRange;
   if (h.metadataEnabled > 1) return ClixValidity::SectionsInconsistent;
@@ -207,7 +205,6 @@ inline ClixValidity validateHeaderStructure(const ClixHeader& h, const uint64_t 
 inline ClixValidity validateHeader(const ClixHeader& h, const uint64_t actualFileSize) {
   const ClixValidity structure = validateHeaderStructure(h, actualFileSize);
   if (structure != ClixValidity::Ok) return structure;
-  if (h.formatVersion != CLIX_FORMAT_VERSION) return ClixValidity::UnknownFormatVersion;
   return h.foldVersion == CLIX_FOLD_VERSION ? ClixValidity::Ok : ClixValidity::StaleFoldVersion;
 }
 

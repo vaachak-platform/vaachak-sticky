@@ -5,50 +5,15 @@
 #include <Memory.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 
 #include "LibraryText.h"
 
 namespace library {
-namespace {
-// Accessed only by the serialized Library lifecycle, never by a background task.
-HalMemory::PsramBuffer retainedCache;
-char retainedBackingPath[64] = {};
-ClixHeader retainedHeader{};
-uint64_t retainedPath = 0;
-uint32_t retainedRevision = 0;
-uint32_t retainedStorageRevision = 0;
-uint32_t retainedMediaRevision = 0;
-constexpr size_t RETAINED_HEADROOM = 2 * 1024 * 1024;
-}  // namespace
 
 LibraryIndexFile::~LibraryIndexFile() { close(); }
 
 bool LibraryIndexFile::open(const char* path) { return openImpl(path, false); }
-
-bool LibraryIndexFile::openRetained(const char* path, uint32_t contentRevision) {
-  close();
-  if (!contentRevision || !retainedCache || retainedRevision != contentRevision ||
-      retainedPath != clixPathHash(path, std::strlen(path)) || !retainedBackingPath[0] ||
-      std::strcmp(retainedBackingPath, path) || !retainedStorageRevision ||
-      retainedStorageRevision != Storage.resourceRevision() || !retainedMediaRevision ||
-      retainedMediaRevision != Storage.mediaRevision())
-    return false;
-  browseStorageRevision = retainedStorageRevision;
-  browseMediaRevision = retainedMediaRevision;
-  head = retainedHeader;
-  if (validateHeader(head, head.selfSize) != ClixValidity::Ok) return false;
-  pathHash = retainedPath;
-  std::memcpy(backingPath, retainedBackingPath, sizeof(backingPath));
-  browseCache = std::move(retainedCache);
-  browseRevision = contentRevision;
-  cacheAttempted = true;
-  opened = true;
-  readFailed = false;
-  lastValidity = ClixValidity::Ok;
-  return true;
-}
 
 bool LibraryIndexFile::openForReconciliation(const char* path) { return openImpl(path, true); }
 
@@ -67,131 +32,72 @@ bool LibraryIndexFile::openImpl(const char* path, const bool acceptStaleFold) {
     return false;
   }
 
-  lastValidity =
-      acceptStaleFold ? validateHeaderStructure(head, file.fileSize64()) : validateHeader(head, file.fileSize64());
+  // Older layouts share the header and records. Reconciliation can recover
+  // their path hashes and arrival history before writing the current layout.
+  lastValidity = acceptStaleFold ? validateHeaderStructure(head, file.fileSize64(), true)
+                                 : validateHeader(head, file.fileSize64());
   if (lastValidity != ClixValidity::Ok) {
     LOG_INF("LIBIDX", "index rejected: %s", clixValidityName(lastValidity));
     file.close();
     return false;
   }
-  // Production index paths fit this fixed key. Longer caller paths keep the
-  // file-backed reader and simply do not opt into retained snapshots.
-  const size_t pathBytes = std::strlen(path) + 1;
-  if (pathBytes <= sizeof(backingPath)) std::memcpy(backingPath, path, pathBytes);
   opened = true;
-  pathHash = clixPathHash(path, std::strlen(path));
   return true;
 }
 
 void LibraryIndexFile::close() {
-  browseCache.reset();
-  cacheAttempted = false;
-  browseRevision = 0;
-  browseStorageRevision = browseMediaRevision = 0;
-  backingPath[0] = 0;
   if (file.isOpen()) file.close();
   opened = false;
+  displayRowCache.reset();
+  cacheAllocationAttempted = false;
 }
 
-bool LibraryIndexFile::cacheForBrowsing(void (*cooperate)(), uint32_t contentRevision) {
-  if (browseCache) return true;
-  if (!opened || cacheAttempted) return false;
-  cacheAttempted = true;
-  if (contentRevision && retainedCache) {
-    if (canReuseBrowseCache(contentRevision)) {
-      browseStorageRevision = retainedStorageRevision;
-      browseMediaRevision = retainedMediaRevision;
-      std::memcpy(backingPath, retainedBackingPath, sizeof(backingPath));
-      browseCache = std::move(retainedCache);
-      browseRevision = contentRevision;
-      LOG_DBG("LIBIDX", "reused browse snapshot: %u bytes", unsigned(head.selfSize));
-      return true;
-    }
-    releaseRetainedBrowseCache();
+bool LibraryIndexFile::ensureDisplayRowCache() {
+  if (!cacheDisplayRow) return false;
+  if (!displayRowCache && !cacheAllocationAttempted) {
+    cacheAllocationAttempted = true;
+    // Under 1.8 KiB, allocated once per open browser index, freed on close.
+    // A stack object is too large for device tasks; global storage would cost
+    // reader RAM even when the Library is closed.
+    displayRowCache = makeUniqueNoThrow<DisplayRowCache>();
+    if (!displayRowCache) LOG_ERR("LIBIDX", "OOM: display row cache; using direct reads");
   }
-  if (!head.selfSize || head.selfSize > BROWSE_CACHE_LIMIT) return false;
-  // At most 2 MiB, once per open index; PSRAM keeps metadata off the task stack
-  // and internal heap. The file path remains available when PSRAM is exhausted.
-  auto buffer = HalMemory::allocatePsram(head.selfSize);
-  if (!buffer) {
-    LOG_ERR("LIBIDX", "PSRAM browse cache unavailable: %u bytes", unsigned(head.selfSize));
+  return displayRowCache != nullptr;
+}
+
+bool LibraryIndexFile::cachedBlobMatches(const ClixRecord& record) const {
+  return opened && displayRowCache && displayRowCache->nameOff == record.nameOff &&
+         displayRowCache->nameLen == record.nameLen;
+}
+
+bool LibraryIndexFile::cacheBlob(const ClixRecord& record) {
+  if (cachedBlobMatches(record)) return true;
+  if (!opened || record.nameOff > head.nameLen || !ensureDisplayRowCache()) return false;
+  auto& cache = *displayRowCache;
+  cache.nameOff = UINT32_MAX;
+  cache.fieldCount = 0;
+  const size_t bytes = std::min<size_t>(sizeof(cache.bytes), head.nameLen - record.nameOff);
+  if (bytes < sizeof(uint64_t) + record.nameLen || !readAt(head.nameStart + record.nameOff, cache.bytes, bytes))
     return false;
+  size_t at = sizeof(uint64_t) + record.nameLen;
+  const uint8_t fields = head.formatVersion >= 3 ? 5 : 3;
+  while (cache.fieldCount < fields && at < bytes) {
+    const uint8_t length = cache.bytes[at];
+    if (length > bytes - at - 1) break;
+    cache.fieldOffsets[cache.fieldCount++] = at;
+    at += 1 + length;
   }
-  const auto sourceContent = Storage.resourceRevision(), sourceMedia = Storage.mediaRevision();
-  constexpr size_t CHUNK = 32 * 1024;
-  for (size_t offset = 0; offset < head.selfSize; offset += CHUNK) {
-    if (cooperate) cooperate();
-    const size_t size = std::min(CHUNK, size_t(head.selfSize) - offset);
-    if (!readAt(offset, buffer.get() + offset, size)) return false;
-  }
-  if (std::memcmp(buffer.get(), &head, sizeof(head))) return false;
-  browseStorageRevision = sourceContent == Storage.resourceRevision() ? sourceContent : 0;
-  browseMediaRevision = sourceMedia == Storage.mediaRevision() ? sourceMedia : 0;
-  browseCache = std::move(buffer);
-  browseRevision = contentRevision;
+  cache.nameOff = record.nameOff;
+  cache.nameLen = record.nameLen;
   return true;
-}
-
-bool LibraryIndexFile::canReuseBrowseCache(uint32_t contentRevision) const {
-  return opened && contentRevision && retainedCache && retainedRevision == contentRevision && retainedStorageRevision &&
-         retainedStorageRevision == Storage.resourceRevision() && retainedMediaRevision &&
-         retainedMediaRevision == Storage.mediaRevision() && retainedPath == pathHash && backingPath[0] &&
-         retainedBackingPath[0] && !std::strcmp(backingPath, retainedBackingPath) &&
-         std::memcmp(&retainedHeader, &head, sizeof(head)) == 0;
-}
-
-void LibraryIndexFile::retainBrowseCache(uint32_t contentRevision) {
-  if (!opened || readFailed || !backingPath[0] || !browseCache || !contentRevision ||
-      browseRevision != contentRevision || !browseStorageRevision ||
-      browseStorageRevision != Storage.resourceRevision() || !browseMediaRevision ||
-      browseMediaRevision != Storage.mediaRevision() || head.selfSize > RETAINED_CACHE_LIMIT ||
-      HalMemory::getPsramHeap().freeBytes < RETAINED_HEADROOM)
-    return;
-  // Reuse the existing allocation; no SD handle or duplicate index survives exit.
-  retainedStorageRevision = browseStorageRevision;
-  retainedMediaRevision = browseMediaRevision;
-  retainedHeader = head;
-  retainedPath = pathHash;
-  retainedRevision = contentRevision;
-  std::memcpy(retainedBackingPath, backingPath, sizeof(retainedBackingPath));
-  retainedCache = std::move(browseCache);
-}
-
-void LibraryIndexFile::dropBrowseCache() {
-  if (browseCache && !file.isOpen()) {
-    ClixHeader current{};
-    if (!backingPath[0] || !Storage.openFileForRead("LIBIDX", backingPath, file) ||
-        file.read(&current, sizeof(current)) != static_cast<int>(sizeof(current)) ||
-        std::memcmp(&current, &head, sizeof(head))) {
-      readFailed = true;
-      if (file.isOpen()) file.close();
-      LOG_ERR("LIBIDX", "Resident index backing file unavailable or changed");
-    }
-  }
-  browseCache.reset();
-  cacheAttempted = true;
-}
-
-void LibraryIndexFile::releaseRetainedBrowseCache() {
-  retainedCache.reset();
-  retainedBackingPath[0] = 0;
-  retainedRevision = 0;
 }
 
 bool LibraryIndexFile::readAt(const uint32_t offset, void* dst, const size_t len) {
   if (!opened) return false;
-  if (offset > head.selfSize || len > head.selfSize - offset) {
-    readFailed = true;
-    return false;
-  }
-  if (browseCache) {
-    std::memcpy(dst, browseCache.get() + offset, len);
-    return true;
-  }
   // Every offset handed to this function comes from the header, and the header
   // was validated against the real file size, so a short read means the card
   // changed under us rather than a bad computation.
-  if (!file.isOpen() || !file.seekSet(offset) || file.read(dst, len) != static_cast<int>(len)) {
+  if (!file.seekSet(offset) || file.read(dst, len) != static_cast<int>(len)) {
     readFailed = true;
     return false;
   }
@@ -216,36 +122,32 @@ uint16_t LibraryIndexFile::ordinalForRow(const SortOrder order, const uint16_t r
       return readAt(authorOrderOffset(head, k), &ordinal, sizeof(ordinal)) && ordinal < head.bookCount ? ordinal : NONE;
     }
     case SortOrder::AuthorFirstAsc:
-    case SortOrder::AuthorFirstDesc:
-    case SortOrder::SeriesAsc:
-    case SortOrder::SeriesDesc:
-    case SortOrder::GenreAsc:
-    case SortOrder::GenreDesc: {
-      const bool reverse =
-          order == SortOrder::AuthorFirstDesc || order == SortOrder::SeriesDesc || order == SortOrder::GenreDesc;
-      const uint16_t k = reverse ? head.bookCount - 1 - row : row;
-      const unsigned section = order == SortOrder::AuthorFirstAsc || order == SortOrder::AuthorFirstDesc ? 2
-                               : order == SortOrder::SeriesAsc || order == SortOrder::SeriesDesc         ? 3
-                                                                                                         : 4;
+    case SortOrder::AuthorFirstDesc: {
+      const uint16_t k = order == SortOrder::AuthorFirstAsc ? row : static_cast<uint16_t>(head.bookCount - 1 - row);
       uint16_t ordinal = NONE;
-      return readAt(head.permStart + (section * uint32_t(head.bookCount) + k) * sizeof(uint16_t), &ordinal,
-                    sizeof(ordinal)) &&
-                     ordinal < head.bookCount
-                 ? ordinal
-                 : NONE;
+      return readAt(firstNameOrderOffset(head, k), &ordinal, sizeof(ordinal)) && ordinal < head.bookCount ? ordinal
+                                                                                                          : NONE;
     }
-    case SortOrder::DateAddedAsc:
-    case SortOrder::DateAddedDesc:
     case SortOrder::RecentAsc:
     case SortOrder::RecentDesc: {
       // arrivalOrder runs oldest first, so both directions share one on-disk
       // permutation.
-      const uint16_t k = (order == SortOrder::RecentAsc || order == SortOrder::DateAddedAsc)
-                             ? row
-                             : static_cast<uint16_t>(head.bookCount - 1 - row);
+      const uint16_t k = order == SortOrder::RecentAsc ? row : static_cast<uint16_t>(head.bookCount - 1 - row);
       uint16_t ordinal = NONE;
       return readAt(arrivalOrderOffset(head, k), &ordinal, sizeof(ordinal)) && ordinal < head.bookCount ? ordinal
                                                                                                         : NONE;
+    }
+    case SortOrder::SeriesAsc:
+    case SortOrder::SeriesDesc:
+    case SortOrder::GenreAsc:
+    case SortOrder::GenreDesc: {
+      if (head.formatVersion < 4) return NONE;
+      const bool series = order == SortOrder::SeriesAsc || order == SortOrder::SeriesDesc;
+      const bool ascending = order == SortOrder::SeriesAsc || order == SortOrder::GenreAsc;
+      const uint16_t k = ascending ? row : static_cast<uint16_t>(head.bookCount - 1 - row);
+      uint16_t ordinal = NONE;
+      const uint32_t offset = series ? seriesOrderOffset(head, k) : genreOrderOffset(head, k);
+      return readAt(offset, &ordinal, sizeof(ordinal)) && ordinal < head.bookCount ? ordinal : NONE;
     }
   }
   return NONE;
@@ -314,6 +216,10 @@ bool LibraryIndexFile::recentRowsFor(const BookIdentity* books, const size_t cou
 
 bool LibraryIndexFile::readRecord(const uint16_t ordinal, ClixRecord& out) {
   if (!opened || ordinal >= head.bookCount) return false;
+  if (displayRowCache && displayRowCache->ordinal == ordinal) {
+    out = displayRowCache->record;
+    return true;
+  }
   if (!readAt(recordOffset(head, ordinal), &out, sizeof(out))) return false;
 
   // Clamp here, at the single point every record enters the program. These
@@ -332,7 +238,17 @@ bool LibraryIndexFile::readRecord(const uint16_t ordinal, ClixRecord& out) {
     out.nameLen = 0;
     out.nameOff = 0;
   }
+  if (ensureDisplayRowCache()) {
+    displayRowCache->record = out;
+    displayRowCache->ordinal = ordinal;
+  }
   return true;
+}
+
+bool LibraryIndexFile::readCreationTime(const uint16_t ordinal, uint32_t& out) {
+  out = 0;
+  if (!opened || head.formatVersion < 5 || ordinal >= head.bookCount) return false;
+  return readAt(creationTimeOffset(head, ordinal), &out, sizeof(out));
 }
 
 bool LibraryIndexFile::readName(const ClixRecord& record, std::string& out) {
@@ -341,6 +257,10 @@ bool LibraryIndexFile::readName(const ClixRecord& record, std::string& out) {
   if (record.nameOff > head.nameLen || sizeof(uint64_t) > head.nameLen - record.nameOff ||
       record.nameLen > head.nameLen - record.nameOff - sizeof(uint64_t))
     return false;
+  if (cachedBlobMatches(record)) {
+    out.assign(reinterpret_cast<const char*>(displayRowCache->bytes + sizeof(uint64_t)), record.nameLen);
+    return true;
+  }
   out.resize(record.nameLen);
   return readAt(head.nameStart + record.nameOff + sizeof(uint64_t), out.data(), record.nameLen);
 }
@@ -352,6 +272,10 @@ bool LibraryIndexFile::readPathHash(const ClixRecord& record, uint64_t& out) {
     readFailed = true;
     return false;
   }
+  if (cachedBlobMatches(record)) {
+    memcpy(&out, displayRowCache->bytes, sizeof(out));
+    return true;
+  }
   return readAt(head.nameStart + record.nameOff, &out, sizeof(out));
 }
 
@@ -361,6 +285,13 @@ bool LibraryIndexFile::readBlobField(const ClixRecord& record, const uint8_t fie
   if (record.nameOff > head.nameLen || sizeof(uint64_t) > head.nameLen - record.nameOff ||
       record.nameLen > head.nameLen - record.nameOff - sizeof(uint64_t))
     return false;
+
+  if (cacheDisplayRow && cacheBlob(record)) {
+    if (field >= displayRowCache->fieldCount) return false;
+    const uint16_t offset = displayRowCache->fieldOffsets[field];
+    out.assign(reinterpret_cast<const char*>(displayRowCache->bytes + offset + 1), displayRowCache->bytes[offset]);
+    return true;
+  }
 
   uint32_t at = record.nameOff + sizeof(uint64_t) + record.nameLen;
   for (uint8_t i = 0; i <= field; i++) {
@@ -379,11 +310,7 @@ bool LibraryIndexFile::readBlobField(const ClixRecord& record, const uint8_t fie
 }
 
 bool LibraryIndexFile::readAuthor(const ClixRecord& record, std::string& out) {
-  return readAuthorField(record, out) && !out.empty();
-}
-
-bool LibraryIndexFile::readAuthorField(const ClixRecord& record, std::string& out) {
-  return readBlobField(record, 0, out);
+  return readBlobField(record, 0, out) && !out.empty();
 }
 
 // The book's own title, after the name and the author. Absent (length 0) for a
@@ -392,60 +319,76 @@ bool LibraryIndexFile::readTitle(const ClixRecord& record, std::string& out) {
   return readBlobField(record, 1, out) && !out.empty();
 }
 
+bool LibraryIndexFile::readDisplayText(const ClixRecord& record, std::string& title, std::string& author) {
+  if (!readBlobField(record, 1, title) || !readBlobField(record, 0, author)) return false;
+  if (title.empty()) {
+    if (!readName(record, title)) return false;
+    const size_t dot = title.find_last_of('.');
+    if (dot != std::string::npos && dot != 0) title.resize(dot);
+  }
+  return true;
+}
+
 bool LibraryIndexFile::readSourceAuthor(const ClixRecord& record, std::string& out) {
   return readBlobField(record, 2, out);
 }
 
-bool LibraryIndexFile::readSeries(const ClixRecord& record, std::string& out) { return readBlobField(record, 3, out); }
-bool LibraryIndexFile::readGenre(const ClixRecord& record, std::string& out) { return readBlobField(record, 4, out); }
+bool LibraryIndexFile::readSeries(const ClixRecord& record, std::string& out) {
+  return head.formatVersion >= 3 && readBlobField(record, 3, out);
+}
+
+bool LibraryIndexFile::readGenre(const ClixRecord& record, std::string& out) {
+  return head.formatVersion >= 3 && readBlobField(record, 4, out);
+}
 
 bool LibraryIndexFile::readSeriesPosition(const ClixRecord& record, uint32_t& out) {
-  std::string value;
-  out = UINT32_MAX;
-  if (!readBlobField(record, 5, value) || value.size() != 8) return false;
-  char* end = nullptr;
-  const auto parsed = strtoul(value.c_str(), &end, 16);
-  if (end != value.c_str() + value.size()) return false;
-  out = static_cast<uint32_t>(parsed);
-  return true;
-}
-
-bool LibraryIndexFile::readFolderOffsets(uint32_t* offsets, size_t capacity, void (*cooperate)()) {
-  if (!opened || !offsets || capacity < head.folderCount) return false;
-  uint32_t offset = head.folderStart;
-  const uint32_t end = head.folderStart + head.folderLen;
-  for (uint16_t n = 0; n < head.folderCount; ++n) {
-    uint8_t length = 0;
-    if (offset >= end || !readAt(offset, &length, 1) || !length || length > end - offset - 1u) return false;
-    offsets[n] = offset;
-    offset += 1u + length;
-    if (cooperate && (n & 63) == 63) cooperate();
-  }
-  return offset == end;
-}
-
-bool LibraryIndexFile::readFolder(uint16_t folder, const uint32_t* offsets, size_t count, std::string& out) {
-  out.clear();
-  if (!opened || !offsets || folder >= head.folderCount || folder >= count) return false;
-  const uint32_t offset = offsets[folder], end = head.folderStart + head.folderLen;
-  uint8_t length = 0;
-  if (offset < head.folderStart || offset >= end || !readAt(offset, &length, 1) || !length ||
-      length > end - offset - 1u)
+  out = CLIX_UNKNOWN_SERIES_POSITION;
+  if (!opened || head.formatVersion < 6 || record.nameOff > head.nameLen ||
+      sizeof(uint64_t) + record.nameLen > head.nameLen - record.nameOff)
     return false;
-  out.resize(length);
-  return readAt(offset + 1, out.data(), length);
+  uint32_t at = record.nameOff + sizeof(uint64_t) + record.nameLen;
+  for (uint8_t field = 0; field < 5; field++) {
+    if (at >= head.nameLen) return false;
+    uint8_t length = 0;
+    if (!readAt(head.nameStart + at, &length, sizeof(length))) return false;
+    ++at;
+    if (length > head.nameLen - at) return false;
+    at += length;
+  }
+  return at <= head.nameLen && sizeof(out) <= head.nameLen - at && readAt(head.nameStart + at, &out, sizeof(out));
 }
 
 bool LibraryIndexFile::readPath(const ClixRecord& record, std::string& out) {
+  return readPath(record, out, nullptr, 0);
+}
+
+bool LibraryIndexFile::buildFolderCheckpoints(uint32_t* offsets, uint16_t& stride) {
+  stride = 0;
+  if (!opened || !offsets || head.folderCount == 0) return false;
+  stride = (head.folderCount + FOLDER_CHECKPOINT_COUNT - 1) / FOLDER_CHECKPOINT_COUNT;
+  uint32_t offset = head.folderStart;
+  const uint32_t folderEnd = head.folderStart + head.folderLen;
+  for (uint32_t i = 0; i < head.folderCount; ++i) {
+    if (offset >= folderEnd) return false;
+    if (i % stride == 0) offsets[i / stride] = offset;
+    uint8_t pathLen = 0;
+    if (!readAt(offset, &pathLen, sizeof(pathLen)) || pathLen == 0 || pathLen > folderEnd - offset - 1u) return false;
+    offset += 1u + pathLen;
+  }
+  return true;
+}
+
+bool LibraryIndexFile::readPath(const ClixRecord& record, std::string& out, const uint32_t* offsets,
+                                const uint16_t stride) {
   out.clear();
   if (!opened || record.folderId >= head.folderCount) return false;
 
-  // Folder records are variable length, so reaching folder n means walking the
-  // n preceding length bytes. At one seek per folder this is only done when a
-  // book is opened or its details are shown, never while paging.
-  uint32_t offset = head.folderStart;
+  // Folder records are variable length. A scan can supply sparse offsets to
+  // bound each walk; ordinary single-book reads still start at folder zero.
+  const uint16_t firstFolder = offsets && stride ? (record.folderId / stride) * stride : 0;
+  uint32_t offset = offsets && stride ? offsets[record.folderId / stride] : head.folderStart;
   const uint32_t folderEnd = head.folderStart + head.folderLen;
-  for (uint16_t i = 0; i <= record.folderId; i++) {
+  for (uint32_t i = firstFolder; i <= record.folderId; i++) {
     if (offset >= folderEnd) return false;
     uint8_t pathLen = 0;
     if (!readAt(offset, &pathLen, sizeof(pathLen)) || pathLen == 0) return false;

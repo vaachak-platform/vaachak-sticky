@@ -1,6 +1,5 @@
 #include "ChapterXPathResolver.h"
 
-#include <Epub/VisibleTextUtils.h>
 #include <Logging.h>
 #include <Print.h>
 #include <Utf8.h>
@@ -11,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,15 +29,19 @@ struct NameCounter {
   int count;
 };
 
-// Mirrors crengine's IsEmptySpace(): only these four count as empty space.
+// XML formatting whitespace; other Unicode spaces can be meaningful book content.
 bool isWhitespaceOnly(const XML_Char* data, const int len) {
-  for (int i = 0; i < len; i++) {
+  for (int i = 0; i < len; ++i) {
     const char c = data[i];
-    if (c != ' ' && c != '\r' && c != '\n' && c != '\t') {
-      return false;
-    }
+    if (c != ' ' && c != '\r' && c != '\n' && c != '\t') return false;
   }
   return true;
+}
+
+int trailingWhitespace(const XML_Char* data, const int len) {
+  int trailing = 0;
+  while (trailing < len && isWhitespaceOnly(data + len - trailing - 1, 1)) ++trailing;
+  return trailing;
 }
 
 struct ParentState {
@@ -89,6 +93,20 @@ size_t countUtf8Codepoints(const XML_Char* data, const int len) {
   return count;
 }
 
+bool equalsTag(const std::string_view name, const std::string_view tag) {
+  if (name.size() != tag.size()) return false;
+  for (size_t i = 0; i < name.size(); i++) {
+    const char c = name[i] >= 'A' && name[i] <= 'Z' ? static_cast<char>(name[i] + ('a' - 'A')) : name[i];
+    if (c != tag[i]) return false;
+  }
+  return true;
+}
+
+bool isNonVisibleTextTag(const std::string_view name) {
+  return equalsTag(name, "head") || equalsTag(name, "style") || equalsTag(name, "script") || equalsTag(name, "title") ||
+         equalsTag(name, "rp") || equalsTag(name, "rt");
+}
+
 class ParagraphTextCounter final : public Print {
  public:
   ParagraphTextCounter() {
@@ -137,8 +155,7 @@ class ParagraphTextCounter final : public Print {
     return size;
   }
 
-  // Visible codepoints up to the end of the last non-whitespace run. Trailing formatting
-  // whitespace is excluded so a 100% target still resolves inside real text.
+  // Exclude trailing formatting whitespace so 100% ends in real text.
   size_t totalVisibleChars() const { return lastTextEndChars; }
 
  private:
@@ -169,9 +186,7 @@ class ParagraphTextCounter final : public Print {
       return;
     }
 
-    if (nonVisibleDepth > 0 || VisibleTextUtils::isNonVisibleElement(name)) {
-      nonVisibleDepth++;
-    }
+    if (nonVisibleDepth > 0 || isNonVisibleTextTag(name)) nonVisibleDepth++;
     depth++;
   }
 
@@ -189,9 +204,7 @@ class ParagraphTextCounter final : public Print {
       return;
     }
 
-    if (nonVisibleDepth > 0) {
-      nonVisibleDepth--;
-    }
+    if (nonVisibleDepth > 0) nonVisibleDepth--;
   }
 
   void onCharacterData(const XML_Char* data, const int len) {
@@ -201,12 +214,8 @@ class ParagraphTextCounter final : public Print {
 
     visibleChars += countUtf8Codepoints(data, len);
     if (!isWhitespaceOnly(data, len)) {
-      // Trailing whitespace inside this run is single-byte, so bytes equal codepoints here.
-      int trailing = 0;
-      while (trailing < len && isWhitespaceOnly(data + len - 1 - trailing, 1)) {
-        trailing++;
-      }
-      lastTextEndChars = visibleChars - static_cast<size_t>(trailing);
+      // XML whitespace is single-byte, so its byte and codepoint counts agree.
+      lastTextEndChars = visibleChars - static_cast<size_t>(trailingWhitespace(data, len));
     }
   }
 
@@ -217,14 +226,15 @@ class ParagraphTextCounter final : public Print {
   bool stopped = false;
   int depth = 0;
   int bodyDepth = -1;
-  uint16_t nonVisibleDepth = 0;
+  int nonVisibleDepth = 0;
   size_t visibleChars = 0;
   size_t lastTextEndChars = 0;
 };
 
-class XPathParagraphResolver final : public Print {
+class XPathElementResolver final : public Print {
  public:
-  explicit XPathParagraphResolver(const int targetParagraph) : targetParagraph(targetParagraph) {
+  XPathElementResolver(const int targetElement, const char* targetTag)
+      : targetElement(targetElement), targetTag(targetTag) {
     parser = XML_ParserCreate(nullptr);
     if (!parser) {
       LOG_ERR("KOX", "Failed to create XML parser");
@@ -232,10 +242,10 @@ class XPathParagraphResolver final : public Print {
     }
 
     XML_SetUserData(parser, this);
-    XML_SetElementHandler(parser, &XPathParagraphResolver::startElement, &XPathParagraphResolver::endElement);
+    XML_SetElementHandler(parser, &XPathElementResolver::startElement, &XPathElementResolver::endElement);
   }
 
-  ~XPathParagraphResolver() override { destroyXmlParser(parser); }
+  ~XPathElementResolver() override { destroyXmlParser(parser); }
 
   bool ok() const { return parser != nullptr && parseOk; }
 
@@ -276,12 +286,12 @@ class XPathParagraphResolver final : public Print {
 
  private:
   static void XMLCALL startElement(void* userData, const XML_Char* name, const XML_Char**) {
-    auto* self = static_cast<XPathParagraphResolver*>(userData);
+    auto* self = static_cast<XPathElementResolver*>(userData);
     self->onStartElement(name);
   }
 
   static void XMLCALL endElement(void* userData, const XML_Char* name) {
-    auto* self = static_cast<XPathParagraphResolver*>(userData);
+    auto* self = static_cast<XPathElementResolver*>(userData);
     self->onEndElement(name);
   }
 
@@ -302,18 +312,13 @@ class XPathParagraphResolver final : public Print {
     path.push_back({name, siblingIndex});
     parentStates.emplace_back();
 
-    // Count both <p> and <li> as paragraph-like positions, matching how the section
-    // layout tracks them (xpathParagraphIndex and xpathListItemIndex). This ensures
-    // KOReader progress in list items maps to the correct XPath.
-    if (name == "p") {
-      paragraphCount++;
-    } else if (name == "li") {
-      paragraphCount++;
-    }
-    if (paragraphCount == targetParagraph) {
-      xpath = buildParagraphXPath(spineIndex, path, 0, 0);
-      stopped = true;
-      XML_StopParser(parser, XML_FALSE);
+    if (name == targetTag) {
+      elementCount++;
+      if (elementCount == targetElement) {
+        xpath = buildParagraphXPath(spineIndex, path, 0, 0);
+        stopped = true;
+        XML_StopParser(parser, XML_FALSE);
+      }
     }
 
     depth++;
@@ -343,13 +348,14 @@ class XPathParagraphResolver final : public Print {
   }
 
   XML_Parser parser = nullptr;
-  const int targetParagraph;
+  const int targetElement;
+  const char* targetTag;
   bool parseOk = true;
   bool insideBody = false;
   bool stopped = false;
   int depth = 0;
   int bodyDepth = -1;
-  int paragraphCount = 0;
+  int elementCount = 0;
   std::vector<ParentState> parentStates;
   std::vector<PathSegment> path;
   std::string xpath;
@@ -360,8 +366,9 @@ class XPathProgressResolver final : public Print {
   enum class BoundaryMode { Exclusive, Inclusive };
 
   explicit XPathProgressResolver(const size_t targetVisibleChar,
-                                 const BoundaryMode boundaryMode = BoundaryMode::Exclusive)
-      : targetVisibleChar(targetVisibleChar), boundaryMode(boundaryMode) {
+                                 const BoundaryMode boundaryMode = BoundaryMode::Exclusive,
+                                 const uint8_t minimumPathDepth = 0)
+      : targetVisibleChar(targetVisibleChar), boundaryMode(boundaryMode), minimumPathDepth(minimumPathDepth) {
     parser = XML_ParserCreate(nullptr);
     if (!parser) {
       LOG_ERR("KOX", "Failed to create XML parser");
@@ -392,6 +399,9 @@ class XPathProgressResolver final : public Print {
     }
     return parseOk;
   }
+
+  size_t getLastEligibleEnd() const { return lastEligibleEnd; }
+  size_t getVisibleChars() const { return visibleChars; }
 
   bool hasMatch() const { return !xpath.empty(); }
   const std::string& getXPath() const { return xpath; }
@@ -433,23 +443,19 @@ class XPathProgressResolver final : public Print {
   }
 
   static void XMLCALL comment(void* userData, const XML_Char*) {
-    auto* self = static_cast<XPathProgressResolver*>(userData);
-    self->onMarkupBoundary();
+    static_cast<XPathProgressResolver*>(userData)->onMarkupBoundary();
   }
 
   static void XMLCALL processingInstruction(void* userData, const XML_Char*, const XML_Char*) {
-    auto* self = static_cast<XPathProgressResolver*>(userData);
-    self->onMarkupBoundary();
+    static_cast<XPathProgressResolver*>(userData)->onMarkupBoundary();
   }
 
   static void XMLCALL startCdataSection(void* userData) {
-    auto* self = static_cast<XPathProgressResolver*>(userData);
-    self->onMarkupBoundary();
+    static_cast<XPathProgressResolver*>(userData)->onMarkupBoundary();
   }
 
   static void XMLCALL endCdataSection(void* userData) {
-    auto* self = static_cast<XPathProgressResolver*>(userData);
-    self->onMarkupBoundary();
+    static_cast<XPathProgressResolver*>(userData)->onMarkupBoundary();
   }
 
   void onStartElement(const XML_Char* rawName) {
@@ -466,15 +472,13 @@ class XPathProgressResolver final : public Print {
       return;
     }
 
-    pendingTextNode = true;
     const int siblingIndex = parentStates.back().nextIndex(name);
     path.push_back({name, siblingIndex});
     parentStates.emplace_back();
     textNodeIndexStack.push_back(0);
+    pendingTextNode = true;
 
-    if (nonVisibleDepth > 0 || VisibleTextUtils::isNonVisibleElement(name)) {
-      nonVisibleDepth++;
-    }
+    if (nonVisibleDepth > 0 || isNonVisibleTextTag(name)) nonVisibleDepth++;
 
     depth++;
   }
@@ -496,14 +500,12 @@ class XPathProgressResolver final : public Print {
       return;
     }
 
-    if (nonVisibleDepth > 0) {
-      nonVisibleDepth--;
-    }
+    if (nonVisibleDepth > 0) nonVisibleDepth--;
 
-    pendingTextNode = true;
     if (!textNodeIndexStack.empty()) {
       textNodeIndexStack.pop_back();
     }
+    pendingTextNode = true;
     if (!path.empty()) {
       path.pop_back();
     }
@@ -512,9 +514,6 @@ class XPathProgressResolver final : public Print {
     }
   }
 
-  // Visible-offset counting mirrors ChapterHtmlSlimParser::characterData (every body
-  // codepoint outside non-visible elements), so offsets recorded by the page LUT line up
-  // with what is counted here regardless of which elements hold the text.
   void onCharacterData(const XML_Char* data, const int len) {
     if (!insideBody || nonVisibleDepth > 0 || len <= 0 || stopped) {
       return;
@@ -529,10 +528,9 @@ class XPathProgressResolver final : public Print {
 
     // Start a new text node on first non-empty content after any structural boundary.
     // Only counting non-empty nodes matches KOReader's text()[N] indexing behavior,
-    // which skips empty text nodes created by bare <a id="anchor"/> anchors. crengine
-    // also drops a whitespace-only run that is the first child of a block element, but
-    // "block" there comes from the computed style (display, white-space), which this
-    // resolver does not see, so such a run is counted here like any other.
+    // which skips empty text nodes created by bare <a id="anchor"/> anchors.
+    // Keep whitespace-only nodes in the numbering: crengine's block whitespace
+    // rules depend on computed CSS, which this streaming resolver cannot see.
     if (pendingTextNode) {
       if (!textNodeIndexStack.empty()) {
         textNodeIndexStack.back()++;
@@ -541,42 +539,56 @@ class XPathProgressResolver final : public Print {
       pendingTextNode = false;
     }
 
-    // Whitespace-only runs are never used as anchors: a target that falls inside one is
-    // carried forward and resolves at the start of the next text run instead.
     const size_t nextVisibleChars = visibleChars + codepointCount;
-    const bool targetReached = boundaryMode == BoundaryMode::Inclusive ? targetVisibleChar <= nextVisibleChars
-                                                                       : targetVisibleChar < nextVisibleChars;
-    if (targetReached && !whitespaceOnly) {
+    const bool targetInCurrentChunk = boundaryMode == BoundaryMode::Inclusive ? targetVisibleChar <= nextVisibleChars
+                                                                              : targetVisibleChar < nextVisibleChars;
+    const bool eligiblePath = path.size() >= minimumPathDepth;
+    if (eligiblePath && !whitespaceOnly) {
+      lastEligibleEnd = nextVisibleChars - static_cast<size_t>(trailingWhitespace(data, len));
+    }
+    if (targetInCurrentChunk && eligiblePath && !whitespaceOnly) {
+      // Advance whitespace targets to real text independently of Expat's chunk
+      // boundaries. Inclusive progress may still end just after a real character.
       const size_t delta = targetVisibleChar > visibleChars ? targetVisibleChar - visibleChars : 0;
-      const int texNode = textNodeIndexStack.empty() ? 0 : textNodeIndexStack.back();
-      const size_t charOff = visibleChars - textNodeStartChars + delta;
-      xpath = buildParagraphXPath(spineIndex, path, texNode, charOff);
-      stopped = true;
-      XML_StopParser(parser, XML_FALSE);
-      return;
+      const auto* ptr = reinterpret_cast<const unsigned char*>(data);
+      const auto* end = ptr + len;
+      size_t offset = 0;
+      while (ptr < end) {
+        const bool whitespace = isWhitespaceOnly(reinterpret_cast<const XML_Char*>(ptr), 1);
+        const bool reached = boundaryMode == BoundaryMode::Inclusive ? delta <= offset + 1 : delta <= offset;
+        if (reached && !whitespace) {
+          const int textNode = textNodeIndexStack.empty() ? 0 : textNodeIndexStack.back();
+          const size_t charOff = visibleChars - textNodeStartChars + std::max(delta, offset);
+          xpath = buildParagraphXPath(spineIndex, path, textNode, charOff);
+          stopped = true;
+          XML_StopParser(parser, XML_FALSE);
+          return;
+        }
+        utf8NextCodepoint(&ptr);
+        ++offset;
+      }
     }
 
     visibleChars = nextVisibleChars;
   }
 
   void onMarkupBoundary() {
-    if (!insideBody || nonVisibleDepth > 0 || stopped) {
-      return;
-    }
-
+    if (!insideBody || nonVisibleDepth > 0 || stopped || pendingTextNode) return;
     pendingTextNode = true;
   }
 
   XML_Parser parser = nullptr;
   const size_t targetVisibleChar;
   const BoundaryMode boundaryMode;
+  const uint8_t minimumPathDepth;
+  size_t lastEligibleEnd = 0;
   bool parseOk = true;
   bool insideBody = false;
   bool stopped = false;
   bool pendingTextNode = true;
   int depth = 0;
   int bodyDepth = -1;
-  uint16_t nonVisibleDepth = 0;
+  int nonVisibleDepth = 0;
   size_t visibleChars = 0;
   size_t textNodeStartChars = 0;
   std::vector<int> textNodeIndexStack;
@@ -584,71 +596,68 @@ class XPathProgressResolver final : public Print {
   std::vector<PathSegment> path;
   std::string xpath;
 };
+
+std::string resolveVisibleOffset(const std::shared_ptr<Epub>& epub, const int spineIndex, const std::string& href,
+                                 size_t target, XPathProgressResolver::BoundaryMode boundaryMode,
+                                 const uint8_t minimumPathDepth) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    XPathProgressResolver resolver(target, boundaryMode, minimumPathDepth);
+    if (!resolver.ok()) return "";
+    resolver.spineIndex = spineIndex;
+    if (!epub->readItemContentsToStream(href, resolver, 1024) || !resolver.finish()) return "";
+    if (resolver.hasMatch()) return resolver.getXPath();
+    if (minimumPathDepth == 0 || resolver.getLastEligibleEnd() == 0 || target > resolver.getVisibleChars()) return "";
+    // Trailing container whitespace has no next child. Re-read at the last
+    // eligible character, without retaining a path for every parsed text chunk.
+    target = resolver.getLastEligibleEnd() - 1;
+    boundaryMode = XPathProgressResolver::BoundaryMode::Exclusive;
+  }
+  return "";
+}
+
+std::string findXPathForElement(const std::shared_ptr<Epub>& epub, const int spineIndex, const uint16_t elementIndex,
+                                const char* tagName) {
+  if (!epub || elementIndex == 0 || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
+    return "";
+  }
+
+  const auto href = epub->getSpineItem(spineIndex).href;
+  if (href.empty()) {
+    return "";
+  }
+
+  XPathElementResolver resolver(elementIndex, tagName);
+  if (!resolver.ok()) {
+    return "";
+  }
+
+  resolver.spineIndex = spineIndex;
+  if (!epub->readItemContentsToStream(href, resolver, 1024) || !resolver.finish()) {
+    return "";
+  }
+
+  if (resolver.hasMatch()) {
+    LOG_DBG("KOX", "Resolved %s %u in spine %d -> %s", tagName, elementIndex, spineIndex, resolver.getXPath().c_str());
+    return resolver.getXPath();
+  }
+
+  LOG_DBG("KOX", "%s %u not found in spine %d", tagName, elementIndex, spineIndex);
+  return "";
+}
 }  // namespace
 
 std::string ChapterXPathResolver::findXPathForParagraph(const std::shared_ptr<Epub>& epub, const int spineIndex,
                                                         const uint16_t paragraphIndex) {
-  if (!epub || paragraphIndex == 0 || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
-    return "";
-  }
-
-  const auto href = epub->getSpineItem(spineIndex).href;
-  if (href.empty()) {
-    return "";
-  }
-
-  XPathParagraphResolver resolver(paragraphIndex);
-  if (!resolver.ok()) {
-    return "";
-  }
-
-  resolver.spineIndex = spineIndex;
-  if (!epub->readItemContentsToStream(href, resolver, 1024) || !resolver.finish()) {
-    return "";
-  }
-
-  if (resolver.hasMatch()) {
-    LOG_DBG("KOX", "Resolved paragraph %u in spine %d -> %s", paragraphIndex, spineIndex, resolver.getXPath().c_str());
-    return resolver.getXPath();
-  }
-
-  LOG_DBG("KOX", "Paragraph %u not found in spine %d", paragraphIndex, spineIndex);
-  return "";
+  return findXPathForElement(epub, spineIndex, paragraphIndex, "p");
 }
 
-std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, const int spineIndex,
-                                                                const uint32_t visibleTextOffset) {
-  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
-    return "";
-  }
-
-  const auto href = epub->getSpineItem(spineIndex).href;
-  if (href.empty()) {
-    return "";
-  }
-
-  XPathProgressResolver resolver(visibleTextOffset);
-  if (!resolver.ok()) {
-    return "";
-  }
-
-  resolver.spineIndex = spineIndex;
-  if (!epub->readItemContentsToStream(href, resolver, 1024) || !resolver.finish()) {
-    return "";
-  }
-
-  if (resolver.hasMatch()) {
-    LOG_DBG("KOX", "Resolved visible offset %u in spine %d -> %s", visibleTextOffset, spineIndex,
-            resolver.getXPath().c_str());
-    return resolver.getXPath();
-  }
-
-  LOG_DBG("KOX", "Visible offset %u not found in spine %d", visibleTextOffset, spineIndex);
-  return "";
+std::string ChapterXPathResolver::findXPathForListItem(const std::shared_ptr<Epub>& epub, const int spineIndex,
+                                                       const uint16_t listItemIndex) {
+  return findXPathForElement(epub, spineIndex, listItemIndex, "li");
 }
 
 std::string ChapterXPathResolver::findXPathForProgress(const std::shared_ptr<Epub>& epub, const int spineIndex,
-                                                       const float intraSpineProgress) {
+                                                       const float intraSpineProgress, const uint8_t minimumPathDepth) {
   if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
     return "";
   }
@@ -659,15 +668,18 @@ std::string ChapterXPathResolver::findXPathForProgress(const std::shared_ptr<Epu
   }
 
   if (!(intraSpineProgress > 0.0f)) {
+    if (minimumPathDepth > 0) return findXPathForVisibleTextOffset(epub, spineIndex, 0, minimumPathDepth);
     return "/body/DocFragment[" + std::to_string(spineIndex + 1) + "]/body";
   }
 
-  ParagraphTextCounter counter;
-  if (!counter.ok() || !epub->readItemContentsToStream(href, counter, 1024) || !counter.finish()) {
-    return "";
+  size_t totalVisibleChars = 0;
+  {
+    ParagraphTextCounter counter;
+    if (!counter.ok() || !epub->readItemContentsToStream(href, counter, 1024) || !counter.finish()) {
+      return "";
+    }
+    totalVisibleChars = counter.totalVisibleChars();
   }
-
-  const size_t totalVisibleChars = counter.totalVisibleChars();
   if (totalVisibleChars == 0) {
     return "";
   }
@@ -676,22 +688,33 @@ std::string ChapterXPathResolver::findXPathForProgress(const std::shared_ptr<Epu
   const size_t targetVisibleChar =
       std::max<size_t>(1, std::min(totalVisibleChars, static_cast<size_t>(std::ceil(clamped * totalVisibleChars))));
 
-  XPathProgressResolver resolver(targetVisibleChar, XPathProgressResolver::BoundaryMode::Inclusive);
-  if (!resolver.ok()) {
+  const auto xpath = resolveVisibleOffset(epub, spineIndex, href, targetVisibleChar,
+                                          XPathProgressResolver::BoundaryMode::Inclusive, minimumPathDepth);
+  if (xpath.empty()) {
+    LOG_DBG("KOX", "Could not resolve progress %.3f in spine %d", intraSpineProgress, spineIndex);
+  } else {
+    LOG_DBG("KOX", "Resolved progress %.3f in spine %d -> %s", intraSpineProgress, spineIndex, xpath.c_str());
+  }
+  return xpath;
+}
+
+std::string ChapterXPathResolver::findXPathForVisibleTextOffset(const std::shared_ptr<Epub>& epub, const int spineIndex,
+                                                                const uint32_t visibleTextOffset,
+                                                                const uint8_t minimumPathDepth) {
+  if (!epub || spineIndex < 0 || spineIndex >= epub->getSpineItemsCount()) {
     return "";
   }
 
-  resolver.spineIndex = spineIndex;
-  if (!epub->readItemContentsToStream(href, resolver, 1024) || !resolver.finish()) {
+  const auto href = epub->getSpineItem(spineIndex).href;
+  if (href.empty()) {
     return "";
   }
 
-  if (resolver.hasMatch()) {
-    LOG_DBG("KOX", "Resolved progress %.3f in spine %d -> %s", intraSpineProgress, spineIndex,
-            resolver.getXPath().c_str());
-    return resolver.getXPath();
+  const auto xpath = resolveVisibleOffset(epub, spineIndex, href, visibleTextOffset,
+                                          XPathProgressResolver::BoundaryMode::Exclusive, minimumPathDepth);
+  if (xpath.empty()) {
+    LOG_DBG("KOX", "Could not resolve visible offset %lu in spine %d", static_cast<unsigned long>(visibleTextOffset),
+            spineIndex);
   }
-
-  LOG_DBG("KOX", "Could not resolve progress %.3f in spine %d", intraSpineProgress, spineIndex);
-  return "";
+  return xpath;
 }

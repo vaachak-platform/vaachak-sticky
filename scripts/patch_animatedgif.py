@@ -16,7 +16,7 @@ OLD_SNIPPET = """#define MAX_COLORS 256
 #endif // __LINUX__
 """
 
-GUARDED_SNIPPET = """#define MAX_COLORS 256
+NEW_SNIPPET = """#define MAX_COLORS 256
 #ifndef MAX_WIDTH
 #ifdef __LINUX__
 #define MAX_WIDTH 2048
@@ -25,11 +25,6 @@ GUARDED_SNIPPET = """#define MAX_COLORS 256
 #endif // __LINUX__
 #endif // MAX_WIDTH
 """
-
-NEW_SNIPPET = GUARDED_SNIPPET.replace(
-    "#ifdef __LINUX__",
-    "#ifdef CROSSNEXT_GIF_MAX_WIDTH\n#define MAX_WIDTH CROSSNEXT_GIF_MAX_WIDTH\n#elif defined(__LINUX__)",
-)
 
 MAX_WIDTH_DEFINE_RE = re.compile(r"^\s*#\s*define\s+MAX_WIDTH\b", re.MULTILINE)
 MAX_WIDTH_GUARD_RE = re.compile(
@@ -91,13 +86,7 @@ def _patch_header(header_path):
 
     max_width_define = MAX_WIDTH_DEFINE_RE.search(text)
     max_width_guard = MAX_WIDTH_GUARD_RE.search(text)
-    if NEW_SNIPPET in text:
-        return True
-    if GUARDED_SNIPPET in text:
-        with open(header_path, "w", encoding="utf-8") as file:
-            file.write(text.replace(GUARDED_SNIPPET, NEW_SNIPPET, 1))
-        return True
-    if (
+    if NEW_SNIPPET in text or (
         max_width_define
         and max_width_guard
         and max_width_guard.start() < max_width_define.start()

@@ -23,9 +23,7 @@ class KOReaderDocumentId {
    * @param filePath Path to the file (typically an EPUB)
    * @return 32-character lowercase hex string, or empty string on failure
    */
-  static std::string calculate(const std::string& filePath);
-  // Borrow a reusable chunk for batch operations; ownership remains with the caller.
-  static std::string calculate(const std::string& filePath, uint8_t* scratch, size_t bytes);
+  static std::string calculate(const std::string& filePath, uint32_t* sampledSize = nullptr);
 
   /**
    * Calculate document hash from filename only (filename-based sync mode).

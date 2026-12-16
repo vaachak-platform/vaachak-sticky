@@ -3,13 +3,22 @@
 #include <BoardConfig.h>
 #include <esp_rom_sys.h>
 
-#include <cstring>
+#include <atomic>
+#include <cstdio>
 #include <string>
+
+#ifdef SIMULATOR
+#include <Arduino.h>
+
+MySerialImpl MySerialImpl::instance;
+
+size_t MySerialImpl::write(uint8_t b) { return logSerial.write(b); }
+size_t MySerialImpl::write(const uint8_t* buffer, size_t size) { return logSerial.write(buffer, size); }
+void MySerialImpl::flush() { logSerial.flush(); }
+#endif
 
 #define MAX_ENTRY_LEN 256
 #define MAX_LOG_LINES 16
-
-static uint32_t droppedLogLines = 0;
 
 // Simple ring buffer log, useful for error reporting when we encounter a crash
 RTC_NOINIT_ATTR char logMessages[MAX_LOG_LINES][MAX_ENTRY_LEN];
@@ -21,8 +30,14 @@ RTC_NOINIT_ATTR size_t logHead = 0;
 // never properly initialized.
 RTC_NOINIT_ATTR uint32_t rtcLogMagic;
 static constexpr uint32_t LOG_RTC_MAGIC = 0xDEADBEEF;
+// Boot code decides whether the RTC ring belongs to a previous panic before
+// allowing any startup log to overwrite it. This costs no second log buffer.
+static std::atomic<bool> logRetentionPaused{true};
+
+void pauseLogRetention(const bool paused) { logRetentionPaused = paused; }
 
 void addToLogRingBuffer(const char* message) {
+  if (logRetentionPaused) return;
   // Add the message to the ring buffer, overwriting old messages if necessary.
   // If the magic is wrong or logHead is out of range (RTC_NOINIT_ATTR garbage
   // on cold boot), clear the entire buffer so subsequent reads are safe.
@@ -65,38 +80,20 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
     }
   }
   va_end(args);
-#if FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF
-  // Sticky's USB serial bridge uses UART0; ROM output also works before Serial0.begin().
+#if defined(SIMULATOR)
+  std::fputs(buf, stderr);
+#elif FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF
+  // IDF/ROM console path for boards monitored over USB-Serial-JTAG, where the
+  // HWCDC `operator bool` reads false under `pio device monitor` and logs would
+  // otherwise be silently dropped (e.g. Sticky).
   esp_rom_printf("%s", buf);
 #else
-  // Disconnected, write() queues without blocking and re-arms the TX interrupt
-  // that clears a stale disconnect (after a SOF-watchdog flap at the 10 MHz
-  // low-power clock HWCDC keeps `connected` false until its next TX interrupt).
-  //
-  // Connected, only if it fits RIGHT NOW. When a connected write cannot drain
-  // inside tx_timeout_ms, HWCDC gives up and sets connected = false -- and from
-  // then on the device answers nothing on the cable while Wi-Fi carries on,
-  // which is the "wedge" that needs a physical button press. A log line is the
-  // wrong thing to wedge a device for, so a line that does not fit is dropped
-  // rather than waited on. It still reaches the RTC ring below either way,
-  // which is what /api/dev/log and /api/dev/crash read.
-#if defined(SIMULATOR)
-  // The simulator's HWCDC shim writes to stderr: no ring, nothing to fill,
-  // and no availableForWrite() to ask.
+  // HWCDC can briefly report disconnected at the low-power clock. Writing
+  // still queues the log and re-arms transmission after that transient.
   logSerial.print(buf);
-#else
-  const size_t want = strlen(buf);
-  if (!logSerial || logSerial.availableForWrite() >= static_cast<int>(want)) {
-    logSerial.print(buf);
-  } else {
-    droppedLogLines++;
-  }
-#endif
 #endif
   addToLogRingBuffer(buf);
 }
-
-uint32_t getDroppedLogLines() { return droppedLogLines; }
 
 std::string getLastLogs() {
   if (rtcLogMagic != LOG_RTC_MAGIC) {

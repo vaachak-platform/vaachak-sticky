@@ -5,8 +5,8 @@ add_executable(ReleaseJsonParserTest
 )
 
 target_include_directories(ReleaseJsonParserTest PRIVATE
-  ${REPO_ROOT}/lib/JsonParser
   ${REPO_ROOT}/freeink-sdk/libs/network/JsonSax/include
+  ${REPO_ROOT}/lib/JsonParser
 )
 
 target_link_libraries(ReleaseJsonParserTest PRIVATE

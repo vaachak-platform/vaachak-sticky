@@ -71,20 +71,6 @@ TEST_F(GifDecoderTest, RejectsMissingCodeSizeAndTruncatedLocalPalette) {
   EXPECT_FALSE(inspect(bytes, info));
 }
 
-TEST_F(GifDecoderTest, EmptyExtensionsCannotBypassHeaderBudget) {
-  auto bytes = fromHex(SMALL_GIF);
-  std::vector<uint8_t> extensions;
-  extensions.reserve(GifCommon::MAX_HEADER_BYTES + 3);
-  for (size_t i = 0; i < GifCommon::MAX_HEADER_BYTES; i += 3) {
-    extensions.push_back(0x21);
-    extensions.push_back(0xfe);
-    extensions.push_back(0);
-  }
-  bytes.insert(bytes.begin() + 25, extensions.begin(), extensions.end());
-  GifBasicInfo info;
-  EXPECT_FALSE(inspect(bytes, info));
-}
-
 struct DrawCount {
   int rows = 0;
   int pixels = 0;

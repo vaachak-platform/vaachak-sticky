@@ -8,13 +8,12 @@ extern "C" {
 #undef otherwise
 
 #include <Logging.h>
-#include <Memory.h>
 #include <Utf8.h>
 
 #include <cstring>
 #include <mutex>
 
-// Guards the shared workspace in applyBidiVisual() and
+// Guards the static bidi_char buffers in applyBidiVisual() and
 // computeVisualWordOrder().  The bidi+shaping pipeline is not reentrant;
 // this mutex serialises access so multi-core callers don't corrupt each
 // other's intermediate state.
@@ -35,24 +34,13 @@ bool isNaturalDirectionClass(const uchar cls) {
   }
 }
 
-struct BidiWorkspace {
-  bidi_char line[BIDI_MAX_LINE];
-  bidi_char shaped[BIDI_MAX_LINE];
-};
-
-// Retained after first use to avoid allocation churn on every RTL token.
-std::unique_ptr<BidiWorkspace> bidiWorkspace;
-
-// Caller holds bidiMutex, including during allocation and subsequent use.
-BidiWorkspace* getWorkspace() {
-  if (!bidiWorkspace) {
-    bidiWorkspace = makeUniqueNoThrow<BidiWorkspace>();
-    if (!bidiWorkspace) {
-      LOG_ERR("BIDI", "Failed to allocate %zu-byte workspace", sizeof(BidiWorkspace));
-    }
-  }
-  return bidiWorkspace.get();
-}
+// Shared visual-reorder scratch for applyBidiVisual() and
+// computeVisualWordOrder(). Both run on the single render task and never call
+// each other, so one buffer is reused instead of a per-function static — saving
+// ~1.5 KB of always-resident RAM. Not reentrant (same assumption as the
+// previous per-function statics).
+bidi_char sharedBidiLine[BIDI_MAX_LINE];
+bidi_char sharedBidiShaped[BIDI_MAX_LINE];
 
 }  // namespace
 
@@ -109,10 +97,8 @@ bool applyBidiVisual(const char* utf8, std::string& out, int paragraphLevel) {
   if (!utf8 || !*utf8) return false;
   const std::lock_guard<std::mutex> lock(bidiMutex);
 
-  auto* const workspace = getWorkspace();
-  if (!workspace) return false;
-  bidi_char* const line = workspace->line;
-  bidi_char* const shaped = workspace->shaped;
+  bidi_char* const line = sharedBidiLine;
+  bidi_char* const shaped = sharedBidiShaped;
   int count = 0;
   int lastBase = -1;           // last non-formatter character (mintty's ibase)
   uint8_t pendingJoiners = 0;  // ZWJ/ZWNJ seen since lastBase
@@ -163,15 +149,6 @@ bool applyBidiVisual(const char* utf8, std::string& out, int paragraphLevel) {
   for (int i = 0; i < count; i++) {
     const uint32_t cp = shaped[i].wc;
     if (filtered(cp)) continue;
-    // Match the name's base letters in visual order, skipping their niqqud.
-    int end = cp == 0x05D4 || isTransparentMark(cp) ? i : count, matched = 0;
-    for (; end < count && matched < 4; ++end)
-      if (!isTransparentMark(shaped[end].wc)) matched = shaped[end].wc == U"הוהי"[matched] ? matched + 1 : 5;
-    if (matched == 4) {
-      out += "'ה";
-      i = end - 1;
-      continue;
-    }
     if (!isTransparentMark(cp)) {
       utf8AppendCodepoint(cp, out);
       continue;
@@ -207,9 +184,7 @@ bool computeVisualWordOrder(const std::vector<std::string>& words, bool paragrap
   if (nWords <= 1 || nWords > BIDI_MAX_LINE) return false;
   const std::lock_guard<std::mutex> lock(bidiMutex);
 
-  auto* const workspace = getWorkspace();
-  if (!workspace) return false;
-  bidi_char* const line = workspace->line;
+  bidi_char* const line = sharedBidiLine;
   int count = 0;
   bool truncated = false;
 

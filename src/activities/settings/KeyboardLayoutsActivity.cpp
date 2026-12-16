@@ -4,133 +4,162 @@
 #include <I18n.h>
 
 #include "CrossPointSettings.h"
-#include "I18nKeys.h"
 #include "MappedInputManager.h"
-#include "apps_local/ui/PixelMenuTheme.h"
-#include "apps_local/ui/SettingsMenuStyle.h"
-#include "components/LanguageUiFonts.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
-#include "fontIds.h"
+#include "components/UIThemeTokens.h"
+#include "components/UiAppHelpers.h"
 
 namespace fui = freeink::ui;
+namespace {
+constexpr fui::ActionId ACTION_ROW = 1;
+}
+
+KeyboardLayoutsActivity::KeyboardLayoutsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+    : Activity("KeyboardLayouts", renderer, mappedInput),
+      uiTarget(makeUiTarget(renderer)),
+      app(uiTarget, uiTarget.deviceContext()) {}
 
 void KeyboardLayoutsActivity::onEnter() {
+  Activity::onEnter();
   workingMask = keyboard_layouts::enabled();
-  installed = keyboard_layouts::scanCardLayouts();
-  workingLanguages = SETTINGS.keyboardLanguageLayouts | (installed & keyboard_layouts::languageBit(I18N.getLanguage()));
+  selectedIndex = 0;
+  topIndex = 0;
+  visibleRows = 1;
   edited = false;
-  rowCount = 0;
-  for (const auto& layout : keyboard_layouts::ALL) languages[rowCount++] = layout.language;
-  for (uint8_t n = 0; n < getLanguageCount(); ++n) {
-    const auto language = static_cast<Language>(n);
-    if (language != Language::OOK && !keyboard_layouts::builtinLanguage(language)) languages[rowCount++] = language;
+  uiReady = false;
+  for (uint8_t i = 0; i < keyboard_layouts::COUNT; ++i) {
+    rowItems[i].label = I18N.getLanguageName(keyboard_layouts::ALL[i].language);
+    rowItems[i].actionValue = static_cast<int16_t>(i);
   }
-  UiListActivity::onEnter();
+  applySharedUiTheme(app, uiTarget);
+  app.on(ACTION_ROW, &KeyboardLayoutsActivity::onRowEvent, this);
+  app.setScreen(&KeyboardLayoutsActivity::listScreen, this);
+  requestUpdate();
 }
 
 void KeyboardLayoutsActivity::onExit() {
-  if (edited && (workingMask != SETTINGS.keyboardLayouts || workingLanguages != SETTINGS.keyboardLanguageLayouts)) {
+  if (edited && workingMask != SETTINGS.keyboardLayouts) {
     SETTINGS.keyboardLayouts = workingMask;
-    SETTINGS.keyboardLanguageLayouts = workingLanguages;
     SETTINGS.saveToFile();
   }
   Activity::onExit();
 }
 
-const char* KeyboardLayoutsActivity::headerTitle() const { return tr(STR_KEYBOARD_LAYOUTS); }
-
-bool KeyboardLayoutsActivity::checked(uint8_t i) const {
-  if (i >= rowCount) return false;
-  return i < keyboard_layouts::COUNT ? (workingMask & keyboard_layouts::bitAt(i)) != 0
-                                     : (workingLanguages & keyboard_layouts::languageBit(languages[i])) != 0;
+bool KeyboardLayoutsActivity::isLocked(const uint8_t index) const {
+  const uint16_t bit = keyboard_layouts::bitAt(index);
+  if (!(workingMask & bit)) return false;
+  return ((workingMask & ~bit) & keyboard_layouts::LATIN_BITS) == 0;
 }
 
-bool KeyboardLayoutsActivity::isLocked(uint8_t i) const {
-  if (i >= rowCount || !checked(i)) return false;
-  if (languages[i] == I18N.getLanguage()) return true;
-  return i < keyboard_layouts::COUNT && (workingMask & ~keyboard_layouts::bitAt(i) & keyboard_layouts::LATIN_BITS) == 0;
-}
-
-void KeyboardLayoutsActivity::activateIndex(int index) {
-  RenderLock lock;
-  if (index < 0 || index >= rowCount) return;
-  nav.selected = index;
-  app.clearTapFlash();
-  if (isAvailable(uint8_t(index)) && !isLocked(uint8_t(index))) {
-    if (index < keyboard_layouts::COUNT)
-      workingMask ^= keyboard_layouts::bitAt(uint8_t(index));
-    else
-      workingLanguages ^= keyboard_layouts::languageBit(languages[index]);
+void KeyboardLayoutsActivity::toggleSelected() {
+  const auto index = static_cast<uint8_t>(selectedIndex);
+  if (!isLocked(index)) {
+    workingMask = static_cast<uint16_t>(workingMask ^ keyboard_layouts::bitAt(index));
     edited = true;
   }
-  requestUpdate();
-}
-
-bool KeyboardLayoutsActivity::handleCustomInput() {
-  const auto swipe = mappedInput.wasSwipe();
-  if (swipe != MappedInputManager::SwipeDir::Up && swipe != MappedInputManager::SwipeDir::Down) return false;
-  if (!routingReady()) return true;
-  const int rows = std::max(1, std::min(3, nav.inputPageRows() / 2));
-  app.cancelTouchContact();
   app.clearTapFlash();
-  nav.requestScroll(swipe == MappedInputManager::SwipeDir::Up ? rows : -rows);
   requestUpdate();
-  return true;
 }
 
-bool KeyboardLayoutsActivity::isAvailable(uint8_t index) const {
-  return index < rowCount &&
-         (index < keyboard_layouts::COUNT || (installed & keyboard_layouts::languageBit(languages[index])) != 0);
+void KeyboardLayoutsActivity::onRowEvent(const fui::ActionEvent& event, void* user) {
+  auto* self = static_cast<KeyboardLayoutsActivity*>(user);
+  if (event.value < 0 || event.value >= keyboard_layouts::COUNT) return;
+  self->selectedIndex = event.value;
+  self->toggleSelected();
 }
 
-void KeyboardLayoutsActivity::provideRow(void* context, uint16_t index, fui::ListItem& item) {
-  auto& self = *static_cast<KeyboardLayoutsActivity*>(context);
-  if (index >= self.rowCount) return;
-  const auto language = self.languages[index];
-  const char* name = I18N.getLanguageName(language);
-  item.label = LanguageUiFonts::supportsText(self.renderer, name, 10) ? name : LANGUAGE_CODES[unsigned(language)];
-  item.value = index < keyboard_layouts::COUNT ? tr(STR_LANGUAGE_BUILT_IN) : tr(STR_LANGUAGE_ON_SD);
-  item.labelBold = false;
-  item.actionValue = int16_t(index);
-  item.enabled = self.isAvailable(uint8_t(index));
-  if (item.enabled) {
-    GUI.setCheckboxRow(item, self.checked(uint8_t(index)));
-    if (self.isLocked(uint8_t(index))) item.value = tr(STR_DEFAULT_VALUE);
-  } else {
-    item.value = tr(STR_LANGUAGE_UNAVAILABLE);
+void KeyboardLayoutsActivity::loop() {
+  if (TouchHeaderBackButton::wasTapped(mappedInput, renderer) ||
+      mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    finish();
+    return;
   }
+  if (uiReady) {
+    const auto snapshot = touchSnapshotFrom(mappedInput);
+    if (snapshot.touchPressed || snapshot.touchReleased) {
+      const auto event = app.route(snapshot);
+      if (app.invalidated()) requestUpdate();
+      if (event) return;
+    }
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    toggleSelected();
+    return;
+  }
+
+  const auto swipe = mappedInput.wasSwipe();
+  if (swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Down) {
+    const int next = scrollListBy(topIndex, swipe == MappedInputManager::SwipeDir::Up ? visibleRows : -visibleRows,
+                                  visibleRows, keyboard_layouts::COUNT);
+    if (next != topIndex) {
+      topIndex = next;
+      requestUpdate();
+    }
+    return;
+  }
+
+  const auto move = [this](const int index) {
+    selectedIndex = index;
+    topIndex = followListSelection(selectedIndex, topIndex, visibleRows, keyboard_layouts::COUNT);
+    requestUpdate();
+  };
+  buttonNavigator.onNextRelease(
+      [this, &move] { move(ButtonNavigator::nextIndex(selectedIndex, keyboard_layouts::COUNT)); });
+  buttonNavigator.onPreviousRelease(
+      [this, &move] { move(ButtonNavigator::previousIndex(selectedIndex, keyboard_layouts::COUNT)); });
+  buttonNavigator.onNextContinuous(
+      [this, &move] { move(ButtonNavigator::nextPageIndex(selectedIndex, keyboard_layouts::COUNT, visibleRows)); });
+  buttonNavigator.onPreviousContinuous(
+      [this, &move] { move(ButtonNavigator::previousPageIndex(selectedIndex, keyboard_layouts::COUNT, visibleRows)); });
 }
 
-void KeyboardLayoutsActivity::buildScreen(UiScreen& screen) {
-  pixelui::FontScope fonts(uiTarget, renderer, true);
-  // Native names use the size-matched SD font fallback.
-  uiTarget.setFont(4, UI_10_FONT_ID);
+void KeyboardLayoutsActivity::listScreen(UiApp::ScreenType& screen, void* user) {
+  static_cast<KeyboardLayoutsActivity*>(user)->buildListScreen(screen);
+}
+
+void KeyboardLayoutsActivity::buildListScreen(UiApp::ScreenType& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  pixelui::begin(screen, mappedInput.hasTouch() ? 0 : metrics.buttonHintsHeight);
+  setUiContentMargin(screen, renderer,
+                     fui::Insets{static_cast<int16_t>(TouchHeaderBackButton::contentTop(renderer, mappedInput)), 0,
+                                 static_cast<int16_t>(UITheme::getButtonHintsReserve(renderer)), 0});
+  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+
+  for (uint8_t i = 0; i < keyboard_layouts::COUNT; ++i) {
+    rowItems[i].toggle = !isLocked(i);
+    rowItems[i].toggleChecked = (workingMask & keyboard_layouts::bitAt(i)) != 0;
+    rowItems[i].value = isLocked(i) ? tr(STR_DEFAULT_VALUE) : nullptr;
+  }
+
   fui::ListProps props;
-  props.rowProvider = &KeyboardLayoutsActivity::provideRow;
-  props.rowProviderCtx = this;
-  props.count = rowCount;
+  props.items = rowItems;
+  props.count = keyboard_layouts::COUNT;
+  props.selectedIndex = static_cast<int16_t>(selectedIndex);
   props.action = ACTION_ROW;
   props.inputMask = fui::InputTouch;
-  settingsui::styleRows(props);
-  props.rowHeight = 52;
-  props.toggleWidth = props.toggleHeight = 26;
-  props.rowPaddingY = 5;
-  props.sidePadding = 12;
-  props.textGap = 8;
-  props.labelText.font = props.valueText.font = 4;
-  props.labelText.maxLines = props.valueText.maxLines = 1;
-  props.toggleCheckbox = true;
-  screen.syncListViewport(nav, props, rowCount);
-  // Keep Confirm on a visible row after a touch scroll, without replacing a
-  // newer button-navigation request made during this build.
-  const int selected = props.selectedIndex;
-  const int visible = std::clamp(selected, nav.top, std::min(int(rowCount) - 1, nav.top + nav.visibleRows - 1));
-  if (visible != selected) {
-    int expected = selected;
-    nav.selected.compare_exchange_strong(expected, visible);
-    props.selectedIndex = visible;
+  props.valueInset = 8;
+  props.labelText = screen.theme().bodyText;
+  const auto rows = configureUiList(props, screen.theme(), screen.body());
+  visibleRows = rows > 0 ? rows : 1;
+  topIndex = scrollListBy(topIndex, 0, visibleRows, keyboard_layouts::COUNT);
+  props.topIndex = static_cast<uint16_t>(topIndex);
+  screen.list(props);
+}
+
+void KeyboardLayoutsActivity::render(RenderLock&&) {
+  renderer.clearScreen();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+  if (mappedInput.hasTouchHardware()) {
+    TouchHeaderBackButton::draw(renderer, uiTarget, header, tr(STR_KEYBOARD_LAYOUTS), false);
+  } else {
+    GUI.drawHeader(renderer, header, tr(STR_KEYBOARD_LAYOUTS));
   }
-  pixelui::list(screen, props);
+  uiReady = false;
+  renderUiApp(app, uiTarget);
+  uiReady = true;
+  const auto labels =
+      mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  renderer.displayBuffer();
 }

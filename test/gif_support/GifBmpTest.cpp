@@ -73,10 +73,10 @@ class GifBmpTest : public ::testing::Test {
 };
 
 TEST_F(GifBmpTest, WritesCroppedAndFitCoverHeaders) {
-  for (const bool thresholds : {false, true}) {
+  for (auto profile : {ImageToneProfile::Legacy, ImageToneProfile::Even, ImageToneProfile::PiccoCover}) {
     for (const bool crop : {false, true}) {
       Output out;
-      ASSERT_TRUE(GifToBmpConverter::gifFileToBmpStream(file, out, crop, thresholds));
+      ASSERT_TRUE(GifToBmpConverter::gifFileToBmpStream(file, out, crop, profile));
       checkBmp(out, 40, crop ? 64 : 20, 2);
     }
   }
@@ -86,7 +86,10 @@ TEST_F(GifBmpTest, WritesNativeAndScaledThumbnails) {
   for (const auto [width, height] : {std::pair{8, 4}, {4, 4}, {32, 16}}) {
     Output out;
     ASSERT_TRUE(GifToBmpConverter::gifFileTo1BitBmpStreamWithSize(file, out, width, height));
-    checkBmp(out, width, width / 2, 1);
+    checkBmp(out, width, height, 1);
+    Output adaptive;
+    ASSERT_TRUE(GifToBmpConverter::gifFileTo1BitBmpStreamWithSize(file, adaptive, width, height, true));
+    checkBmp(adaptive, width, width / 2, 1);
   }
 }
 

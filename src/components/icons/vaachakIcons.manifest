@@ -1,0 +1,8 @@
+# Vaachak home categories. Regenerate with:
+# python3 freeink-sdk/libs/assets/Icons/tools/gen_icons.py \
+#   --manifest src/components/icons/vaachakIcons.manifest \
+#   --svgdir <lucide-static>/icons --sizes 24,32 \
+#   --out src/components/icons/vaachakIcons.h
+calendar-days = calendar-days
+wrench = wrench
+gamepad = gamepad-2

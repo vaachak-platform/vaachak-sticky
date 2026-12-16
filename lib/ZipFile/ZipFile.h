@@ -1,17 +1,58 @@
 #pragma once
-#include <HalMemory.h>
 #include <HalStorage.h>
+#include <InflateStream.h>
 
-#include <deque>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
-class ZipEntryReader;
+#include "ZipDirectoryCache.h"
+
+enum class ZipStreamStatus {
+  More,
+  Done,
+  Error,
+};
+
+struct ZipStreamInflateCtx {
+  InflateStream reader;
+  HalFile* file = nullptr;
+  size_t fileRemaining = 0;
+  uint8_t* readBuf = nullptr;
+  size_t readBufSize = 0;
+};
+
+class ZipFileStreamReader {
+ public:
+  ZipFileStreamReader() = default;
+  ~ZipFileStreamReader();
+  ZipFileStreamReader(const ZipFileStreamReader&) = delete;
+  ZipFileStreamReader& operator=(const ZipFileStreamReader&) = delete;
+
+  bool begin(const std::string& zipPath, const char* filename, size_t chunkSize,
+             ZipDirectoryCache* directoryCache = nullptr);
+  ZipStreamStatus pump(Print& out, size_t maxOutputBytes = 0);
+  void abort();
+  size_t produced() const { return totalProduced; }
+
+ private:
+  std::string zipPath;
+  uint16_t method = 0;
+  uint32_t dataOffset = 0;
+  uint32_t compressedSize = 0;
+  uint32_t uncompressedSize = 0;
+  size_t chunkSize = 0;
+  size_t totalProduced = 0;
+  size_t compressedConsumed = 0;
+  uint8_t* readBuffer = nullptr;
+  uint8_t* outputBuffer = nullptr;
+  ZipStreamInflateCtx inflateCtx;
+  bool active = false;
+};
 
 class ZipFile {
-  friend class ZipEntryReader;
+  friend class ZipFileStreamReader;
 
  public:
   struct FileStatSlim {
@@ -23,31 +64,10 @@ class ZipFile {
 
   struct ZipDetails {
     uint32_t centralDirOffset;
+    uint32_t centralDirSize;
+    size_t eocdOffset;
     uint16_t totalEntries;
     bool isSet;
-  };
-
-  // One bounded catalog per Epub; no open file survives a resource operation.
-  class Catalog {
-    friend class ZipFile;
-
-   public:
-    explicit Catalog(const std::string& archive) : archive(archive) {}
-
-   private:
-    struct Entry {
-      char name[256];
-      FileStatSlim stat;
-    };
-    static constexpr size_t CAPACITY = 128;
-    const std::string& archive;
-    std::mutex mutex;
-    HalMemory::PsramBuffer entries;
-    uint32_t content = 0, media = 0;
-    size_t bytes = 0, count = 0, next = 0;
-    ZipDetails details{0, 0, false};
-    uint32_t cursor = 0;
-    bool attempted = false;
   };
 
   // Target for batch uncompressed size lookup (sorted by hash, then len)
@@ -55,6 +75,23 @@ class ZipFile {
     uint64_t hash;   // FNV-1a 64-bit hash of normalized path
     uint16_t len;    // Length of path for collision reduction
     uint16_t index;  // Caller's index (e.g. spine index)
+  };
+
+  // Target and result for batch central-directory identity lookup. The full
+  // path check prevents a hash collision from treating unrelated files as
+  // byte-identical.
+  struct EntryTarget {
+    uint64_t hash;
+    uint16_t len;
+    uint16_t index;
+    const char* path;
+  };
+
+  struct EntryIdentity {
+    uint32_t crc32 = 0;
+    uint32_t compressedSize = 0;
+    uint32_t uncompressedSize = 0;
+    bool found = false;
   };
 
   // FNV-1a 64-bit hash computed from char buffer (no std::string allocation)
@@ -70,29 +107,23 @@ class ZipFile {
  private:
   const std::string& filePath;
   HalFile file;
-  Catalog* catalog = nullptr;
-  uint32_t catalogContent = 0, catalogMedia = 0;
-  bool lookupCatalog(const char* name, FileStatSlim& result);
-  void rememberCatalog(const char* name, const FileStatSlim& result);
-  void rememberDetails();
-  bool catalogCurrent() const;
-  ZipDetails zipDetails = {0, 0, false};
+  ZipDetails zipDetails = {};
+  ZipDirectoryCache* directoryCache = nullptr;
+  bool prepareDirectoryCache();
   std::unordered_map<std::string, FileStatSlim> fileStatSlimCache;
 
   // Cursor for sequential central-dir scanning optimization
   uint32_t lastCentralDirPos = 0;
   bool lastCentralDirPosValid = false;
-  // Bounded lookup key also serves as name scratch; no per-lookup allocation.
-  char lastLookupName[256] = {};
-  FileStatSlim lastLookup = {};
-  bool lastLookupValid = false;
 
   bool loadFileStatSlim(const char* filename, FileStatSlim* fileStat);
   long getDataOffset(const FileStatSlim& fileStat);
   bool loadZipDetails();
+  bool enumerateFilePathsImpl(void* context, void (*callback)(void*, std::string_view));
 
  public:
-  explicit ZipFile(const std::string& filePath, Catalog* catalog = nullptr) : filePath(filePath), catalog(catalog) {}
+  explicit ZipFile(const std::string& filePath, ZipDirectoryCache* cache = nullptr)
+      : filePath(filePath), directoryCache(cache) {}
   ~ZipFile() = default;
   // Zip file can be opened and closed by hand in order to allow for quick calculation of inflated file size
   // It is NOT recommended to pre-open it for any kind of inflation due to memory constraints
@@ -104,80 +135,28 @@ class ZipFile {
   // Batch lookup: scan ZIP central dir once and fill sizes for matching targets.
   // targets must be sorted by (hash, len). sizes[target.index] receives uncompressedSize.
   // Returns number of targets matched.
-  int fillUncompressedSizes(std::deque<SizeTarget>& targets, std::deque<uint32_t>& sizes);
+  int fillUncompressedSizes(const SizeTarget* targets, size_t targetCount, uint32_t* sizes, size_t sizeCount);
+  // Batch lookup for duplicate detection. Targets must be sorted by (hash,
+  // len); identities[target.index] receives the ZIP entry's CRC and sizes.
+  // Returns matches, or -1 on open/header/directory read failure. For callers
+  // that must preserve the cursor's duplicate-name behavior, a nonzero
+  // exactScanEntryLimit requires a complete bounded scan and rejects duplicate
+  // matches or embedded-NUL names.
+  int fillEntryIdentities(const EntryTarget* targets, size_t targetCount, EntryIdentity* identities,
+                          size_t identityCount, size_t exactScanEntryLimit = 0);
   // Due to the memory required to run each of these, it is recommended to not preopen the zip file for multiple
   // These functions will open and close the zip as needed
   uint8_t* readFileToMemory(const char* filename, size_t* size = nullptr, bool trailingNullByte = false);
-  // allowEarlyStop: a short write from `out` is treated as the sink asking to
-  // stop (returns true) instead of a write failure — used by header probes
-  // that only need the first bytes of an entry.
+  bool readStoredFileToStream(const char* filename, Print& out);
   bool readFileToStream(const char* filename, Print& out, size_t chunkSize, bool allowEarlyStop = false);
+  std::unique_ptr<ZipFileStreamReader> openFileStream(const char* filename, size_t chunkSize);
 
   template <typename F>
   bool enumerateFilePaths(F&& callback) {
-    if (!fileStatSlimCache.empty()) {
-      for (const auto& entry : fileStatSlimCache) {
-        callback(std::string_view{entry.first});
-      }
-      return true;
-    }
-
-    return enumerateFileEntries([&callback](std::string_view path, uint32_t, uint32_t) { callback(path); });
-  }
-
-  // Callback receives (path, crc32, compressedSize) for each central-directory
-  // entry. Always scans the central directory: the slim-stat cache does not
-  // hold CRCs.
-  template <typename F>
-  bool enumerateFileEntries(F&& callback) {
-    const bool wasOpen = isOpen();
-    if (!wasOpen && !open()) {
-      return false;
-    }
-
-    if (!loadZipDetails()) {
-      if (!wasOpen) {
-        close();
-      }
-      return false;
-    }
-
-    file.seek(zipDetails.centralDirOffset);
-
-    uint32_t sig;
-    char itemName[256];
-
-    while (file.available()) {
-      file.read(&sig, 4);
-      if (sig != 0x02014b50) {
-        break;
-      }
-
-      file.seekCur(12);
-      uint32_t crc32, compressedSize;
-      file.read(&crc32, 4);
-      file.read(&compressedSize, 4);
-      file.seekCur(4);
-      uint16_t nameLen, m, k;
-      file.read(&nameLen, 2);
-      file.read(&m, 2);
-      file.read(&k, 2);
-      file.seekCur(12);
-
-      if (nameLen < sizeof(itemName)) {
-        file.read(itemName, nameLen);
-        itemName[nameLen] = '\0';
-        callback(std::string_view{itemName, nameLen}, crc32, compressedSize);
-      } else {
-        file.seekCur(nameLen);
-      }
-
-      file.seekCur(m + k);
-    }
-
-    if (!wasOpen) {
-      close();
-    }
-    return true;
+    // Stack-only adapter preserves capturing and const callbacks without
+    // std::function or another copy of the central-directory parser.
+    auto visit = [&callback](std::string_view path) { callback(path); };
+    return enumerateFilePathsImpl(
+        &visit, [](void* context, std::string_view path) { (*static_cast<decltype(visit)*>(context))(path); });
   }
 };

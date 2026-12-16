@@ -1,23 +1,38 @@
 #pragma once
 
-#include <Print.h>
+#include <HalStorage.h>
 
 #include <memory>
 #include <string>
-#include <string_view>
 
-class BookMetadataCache;
+#include "../GfxRenderer/ImageToneProfile.h"
 
 class Txt {
+  std::string filepath;
+  std::string cacheBasePath;
+  std::string cachePath;
+  std::string piccoSourceCoverPath() const { return cachePath + "/cover_picco_source.bmp"; }
+  bool loaded = false;
+  size_t fileSize = 0;
+
  public:
-  static bool isTxtOrMd(std::string_view path);
-  static std::string displayTitle(const std::string& filepath);
-  static bool validateCache(const std::string& filepath, const std::string& cachePath, size_t cachedSize);
-  static void invalidateCache(const std::string& cachePath);
-  static bool streamTxtToHtml(const std::string& filepath, Print& out);
-  static std::string findCompanionCoverImage(const std::string& filepath);
-  static bool convertCoverImageToBmp(const std::string& imagePath, const std::string& destBmpPath, int thumbHeight = 0,
-                                     bool cropped = false, bool originalThresholds = false);
-  static bool buildTxtCache(const std::string& filepath, const std::string& cachePath,
-                            std::unique_ptr<BookMetadataCache>& bookMetadataCache);
+  explicit Txt(std::string path, std::string cacheBasePath);
+
+  bool load();
+  [[nodiscard]] const std::string& getPath() const { return filepath; }
+  [[nodiscard]] const std::string& getCachePath() const { return cachePath; }
+  [[nodiscard]] std::string getTitle() const;
+  [[nodiscard]] size_t getFileSize() const { return fileSize; }
+
+  void setupCacheDir() const;
+  bool clearCache() const;
+
+  // Cover image support - looks for cover.bmp/jpg/jpeg/png in same folder as txt file
+  [[nodiscard]] std::string getCoverBmpPath(ImageToneProfile toneProfile = ImageToneProfile::Legacy,
+                                            bool* sourceBitmap = nullptr) const;
+  [[nodiscard]] bool generateCoverBmp(ImageToneProfile toneProfile = ImageToneProfile::Legacy) const;
+  [[nodiscard]] std::string findCoverImage() const;
+
+  // Read content from file
+  [[nodiscard]] bool readContent(uint8_t* buffer, size_t offset, size_t length) const;
 };

@@ -13,13 +13,11 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
-#include <MemoryManager.h>
 #include <ProtectedBook.h>
 #include <TrustedTime.h>
 #include <WolfsslCrypto.h>
 #include <Zip.h>
 #include <ZipFile.h>
-#include <esp_heap_caps.h>
 
 #include "BookKey.h"
 #include "Epub/parsers/EncryptionManifestProbe.h"
@@ -35,21 +33,12 @@ WolfsslCrypto& crypto() {
   return instance;
 }
 
-void reclaimContentCaches() {
-  // miniz needs a contiguous inflate state plus stream buffers and metadata.
-  // ensureFree() checks total bytes and cannot detect a fragmented heap.
-  constexpr size_t CONTENT_WORKING_SET = 64 * 1024;
-  const size_t before = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  if (before >= CONTENT_WORKING_SET) return;
-  freeink::MemoryManager::instance().clearCaches();
-  LOG_DBG("CPRO", "Cache reclaim: max_block=%u -> %u, free=%u", static_cast<unsigned>(before),
-          static_cast<unsigned>(ESP.getMaxAllocHeap()), static_cast<unsigned>(ESP.getFreeHeap()));
-}
-
 // ByteSource over an SD file (read-only). One open handle per instance.
 class SdByteSource : public ByteSource {
  public:
   explicit SdByteSource(std::string path) : path_(std::move(path)) {}
+  ~SdByteSource() override { close(); }
+  void close() { file_.close(); }
   bool open() {
     file_ = Storage.open(path_.c_str(), O_RDONLY);
     return file_ && file_.isOpen();
@@ -57,14 +46,14 @@ class SdByteSource : public ByteSource {
   // Open once, then reuse across reads — decrypting a book faults many entries.
   bool ensureOpen() { return (file_ && file_.isOpen()) || open(); }
   int32_t readAt(uint64_t offset, void* dst, uint32_t len) override {
-    if (!file_ || !file_.seek64(offset)) return -1;
+    if (!file_ || !file_.seek(offset)) return -1;
     return file_.read(dst, len);
   }
-  uint64_t size() const override { return file_ ? file_.fileSize64() : 0; }
+  uint64_t size() const override { return file_ ? file_.size() : 0; }
 
  private:
   std::string path_;
-  mutable HalFile file_;
+  mutable FsFile file_;
 };
 
 // Adapts an opened ProtectedBook to the reader-facing access interface.
@@ -78,11 +67,12 @@ class ProtectedBookDecryptor : public ContentDecryptor {
   size_t decryptedSize(const std::string& itemPath) const override { return book_->decryptedSize(itemPath); }
 
   bool decryptToSink(const std::string& itemPath, ContentChunkSink sink, void* context) override {
-    // Reuse one open SD handle for the whole reader session rather than
-    // reconstructing and reopening it per encrypted entry.
+    // Close between entries so normal ZIP reads can open the same book.
     if (!source_.ensureOpen()) return false;
-    reclaimContentCaches();
-    if (!book_->decryptEntryToSink(source_, crypto(), itemPath, sink, context)) {
+
+    const bool ok = book_->decryptEntryToSink(source_, crypto(), itemPath, sink, context);
+    source_.close();
+    if (!ok) {
       LOG_ERR("CPRO", "Decrypt failed: %s (%s), free=%u max_block=%u", itemPath.c_str(), book_->lastError().c_str(),
               static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMaxAllocHeap()));
       return false;
@@ -118,7 +108,7 @@ std::unique_ptr<ContentDecryptor> openProtectedBook(const std::string& epubPath,
   }
 
   SdByteSource source(epubPath);
-  reclaimContentCaches();
+
   ZipScan scan;
   if (!source.open() || !scan.open(source)) {
     LOG_ERR("CPRO", "Cannot index protected container");
@@ -132,20 +122,28 @@ std::unique_ptr<ContentDecryptor> openProtectedBook(const std::string& epubPath,
     return nullptr;
   }
   if (!book->openFromScan(source, std::move(scan))) {
+    LOG_ERR("CPRO", "Manifest open failed: %s", book->lastError().c_str());
     err = "cannot open protected content";
     return nullptr;
   }
-  // An encryption manifest containing only font obfuscation does not require
-  // this read path; let the reader open it normally.
-  if (!book->isProtected()) return nullptr;
+  source.close();
+  // The Expat probe already found AES content. Never fall back to plaintext
+  // cache access when the SDK cannot recognize its resource manifest.
+  if (!book->isProtected()) {
+    LOG_ERR("CPRO", "AES manifest has no recognized protected resources");
+    err = "cannot open protected content";
+    return nullptr;
+  }
 
-  uint8_t key[bookkey::KEY_LEN];
+  uint8_t key[bookkey::MAX_KEY_LEN];
   int64_t expiresAt = 0;
-  if (!bookkey::read(epubPath, key, &expiresAt)) {
+  const size_t keyLen = bookkey::read(epubPath, key, &expiresAt);
+  if (keyLen == 0) {
     err = "no content key for this book";
     return nullptr;
   }
-  book->setContentKey(key);
+  book->setContentKey(key, keyLen);
+  memset(key, 0, sizeof(key));
 
   // Loan enforcement. The clock is a persisted monotonic floor (TrustedTime):
   // it can lag real time while the device sat powered off, but can never be
@@ -159,7 +157,7 @@ std::unique_ptr<ContentDecryptor> openProtectedBook(const std::string& epubPath,
       err = "loan date unverified";
       return nullptr;
     }
-    if (now > expiresAt) {
+    if (now >= expiresAt) {
       err = "access expired";
       return nullptr;
     }

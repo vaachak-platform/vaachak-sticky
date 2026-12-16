@@ -30,7 +30,8 @@ TEST(LibraryFormat, StructSizesAreFrozen) {
   EXPECT_EQ(sizeof(ClixHeader), 64u);
   EXPECT_EQ(sizeof(ClixRecord), 128u);
   EXPECT_EQ(sizeof(ClixFolderHeader), 1u);
-  EXPECT_EQ(CLIX_FORMAT_VERSION, 4u);
+  // Version 9 refreshes the resource-folder scan policy without changing the layout.
+  EXPECT_EQ(CLIX_FORMAT_VERSION, 9u);
 }
 
 TEST(LibraryFormat, RecordsTileSectorsExactly) {
@@ -57,7 +58,7 @@ TEST(LibraryFormat, SectionsDoNotOverlap) {
   EXPECT_GE(h.folderStart, sizeof(ClixHeader));
   EXPECT_GE(h.recordStart, h.folderStart + h.folderLen);
   EXPECT_GE(h.permStart, h.recordStart + 200u * sizeof(ClixRecord));
-  EXPECT_GE(h.nameStart, h.permStart + 200u * 5u * sizeof(uint16_t));
+  EXPECT_GE(h.nameStart, creationTimeOffset(h, h.bookCount));
   EXPECT_EQ(h.selfSize, h.nameStart + h.nameLen);
 }
 
@@ -74,13 +75,19 @@ TEST(LibraryFormat, PermutationArraysDoNotOverlapEachOther) {
   const ClixHeader h = makeHeader(100, 116);
   EXPECT_EQ(authorOrderOffset(h, 0), h.permStart);
   EXPECT_EQ(authorOrderOffset(h, 99), h.permStart + 198u);
-  EXPECT_EQ(arrivalOrderOffset(h, 0), h.permStart + 200u);
-  EXPECT_GT(arrivalOrderOffset(h, 0), authorOrderOffset(h, h.bookCount - 1));
+  EXPECT_EQ(firstNameOrderOffset(h, 0), h.permStart + 200u);
+  EXPECT_EQ(arrivalOrderOffset(h, 0), h.permStart + 400u);
+  EXPECT_EQ(seriesOrderOffset(h, 0), h.permStart + 600u);
+  EXPECT_EQ(genreOrderOffset(h, 0), h.permStart + 800u);
+  EXPECT_EQ(creationTimeOffset(h, 0), h.permStart + 1000u);
+  EXPECT_EQ(creationTimeOffset(h, h.bookCount), h.permStart + 1400u);
+  EXPECT_GT(firstNameOrderOffset(h, 0), authorOrderOffset(h, h.bookCount - 1));
+  EXPECT_GT(arrivalOrderOffset(h, 0), firstNameOrderOffset(h, h.bookCount - 1));
 }
 
 TEST(LibraryFormat, SizeArithmeticMatchesTheSpecTable) {
-  // Spec section 3.7, the 200-book row: 512 header + 1536 folders + 25600
-  // records + 2048 permutations + 16000 names.
+  // 200-book row: 512 header + 1536 folders + 25600 records + 3072
+  // permutations/timestamps + 16000 names.
   ClixHeader h{};
   memcpy(h.magic, CLIX_MAGIC, sizeof(CLIX_MAGIC));
   h.formatVersion = CLIX_FORMAT_VERSION;
@@ -90,12 +97,43 @@ TEST(LibraryFormat, SizeArithmeticMatchesTheSpecTable) {
   EXPECT_EQ(h.folderStart, 512u);
   EXPECT_EQ(h.recordStart, 2048u);
   EXPECT_EQ(h.permStart, 2048u + 25600u);
-  EXPECT_EQ(h.selfSize, 45696u);
+  EXPECT_EQ(h.selfSize, 46720u);
 }
 
 TEST(LibraryFormatValidation, AcceptsAWellFormedHeader) {
   const ClixHeader h = makeHeader(60, 116);
   EXPECT_EQ(validateHeader(h, h.selfSize), ClixValidity::Ok);
+}
+
+TEST(LibraryFormatValidation, PreviousLayoutIsOnlyAcceptedForReconciliation) {
+  ClixHeader h = makeHeader(200, 116);
+  const uint32_t currentNameStart = h.nameStart;
+  h.formatVersion = 3;
+  layoutSections(h, h.folderLen, h.nameLen);
+  EXPECT_LT(h.nameStart, currentNameStart);
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize), ClixValidity::UnknownFormatVersion);
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize, true), ClixValidity::Ok);
+
+  h.formatVersion = 4;
+  layoutSections(h, h.folderLen, h.nameLen);
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize), ClixValidity::UnknownFormatVersion);
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize, true), ClixValidity::Ok);
+
+  h.formatVersion = 5;
+  layoutSections(h, h.folderLen, h.nameLen);
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize), ClixValidity::UnknownFormatVersion);
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize, true), ClixValidity::Ok);
+}
+
+TEST(LibraryFormatValidation, PreviousScanPoliciesAreOnlyAcceptedForReconciliation) {
+  ClixHeader h = makeHeader(200, 116);
+  for (const uint8_t version : {7, 8}) {
+    h.formatVersion = version;
+    EXPECT_EQ(validateHeader(h, h.selfSize), ClixValidity::UnknownFormatVersion);
+    EXPECT_EQ(validateHeaderStructure(h, h.selfSize, true), ClixValidity::Ok);
+  }
+  h.formatVersion = CLIX_FORMAT_VERSION + 1;
+  EXPECT_EQ(validateHeaderStructure(h, h.selfSize, true), ClixValidity::UnknownFormatVersion);
 }
 
 TEST(LibraryFormatValidation, RejectsBadMagic) {
@@ -198,12 +236,4 @@ TEST(LibraryFormat, ByteImageIsStableAcrossBuilds) {
   EXPECT_EQ(offsetof(ClixHeader, bookCount), 8u);
   EXPECT_EQ(offsetof(ClixHeader, folderStart), 16u);
   EXPECT_EQ(offsetof(ClixHeader, selfSize), 40u);
-}
-
-TEST(LibraryFormatValidation, LegacyVersionThreeCanOnlyBeOpenedForReconciliation) {
-  auto h = makeHeader(200, 116);
-  h.formatVersion = 3;
-  layoutSections(h, h.folderLen, h.nameLen);
-  EXPECT_EQ(validateHeaderStructure(h, h.selfSize), ClixValidity::Ok);
-  EXPECT_EQ(validateHeader(h, h.selfSize), ClixValidity::UnknownFormatVersion);
 }

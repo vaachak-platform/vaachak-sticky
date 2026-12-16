@@ -1,40 +1,54 @@
 #pragma once
 #include <string>
+#include <utility>
 
 #include "activities/Activity.h"
-#include "activities/boot_sleep/SleepClimateOverlay.h"
-#include "apps_local/reading/ReadingGoal.h"
 
 class Bitmap;
-class HalFile;
 
 class SleepActivity final : public Activity {
  public:
-  explicit SleepActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool fromTimeout = false)
-      : Activity("Sleep", renderer, mappedInput), fromTimeout(fromTimeout) {}
+  explicit SleepActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool canSnapshotOverlayBackground,
+                         std::string currentBookPath = {}, bool fromTimeout = false,
+                         GfxRenderer::Orientation sleepPopupOrientation = GfxRenderer::Orientation::Portrait)
+      : Activity("Sleep", renderer, mappedInput),
+        canSnapshotOverlayBackground(canSnapshotOverlayBackground),
+        currentBookPath(std::move(currentBookPath)),
+        fromTimeout(fromTimeout),
+        sleepPopupOrientation(sleepPopupOrientation) {}
   void onEnter() override;
+  void showSleepPopup();
+  // Whether this screen is independent of the outgoing activity's saves.
+  bool rendersBeforeExit() const;
+  bool hasMonochromeFrame() const { return monochromeFrame; }
 
  private:
-  // De-ghost the panel before painting a sleep image: HALF/FULL are both
-  // single-shot absolute paints with no flush, so a mostly-black inverted sleep
-  // image ghosts the prior high-contrast screen (a reader page) through. One
-  // paint to white resets the baseline so the image paint lands clean (#2588).
-  void flushPanelWhite() const;
+#ifdef SIMULATOR
+  friend struct UpstreamFeatureSmokeTest;
+#endif
   void renderDefaultSleepScreen() const;
   void renderCustomSleepScreen() const;
+  bool renderCustomSleepBmp(const std::string& path) const;
   void renderCoverSleepScreen() const;
-  void renderBitmapSleepScreen(const Bitmap& bitmap, bool preserveBackground = false) const;
-  bool renderSleepOverlayFile(HalFile& file, const char* pathForLog) const;
-  bool renderTransparentOverlayPng(const std::string& path) const;
-  bool renderSleepOverlayPath(const std::string& path) const;
+  void renderReadingStatsSleepScreen() const;
+  void renderMinimalSleepScreen() const;
+  void renderMinimalStatsSleepScreen() const;
+  void renderDashboardSleepScreen() const;
+  struct BitmapPlacement {
+    int x, y, width, height;
+    float cropX, cropY;
+  };
+  BitmapPlacement prepareSleepBitmap(Bitmap& bitmap) const;
+  bool drawSleepBitmap(Bitmap& bitmap, const BitmapPlacement& placement) const;
+  bool renderBitmapSleepScreen(Bitmap& bitmap) const;
   void renderLastScreenSleepScreen() const;
-  void renderTransparentCustomSleepScreen() const;
   void renderBlankSleepScreen() const;
-  void prepareGoalOverlay();
-  void drawGoalOverlay() const;
-  void drawClimateOverlay() const;
-  readinggoal::WallpaperData goalOverlay;
-  sleepclimate::Reading climateOverlay;
-
+  void renderOverlaySleepScreen(Bitmap* cover = nullptr) const;
+  mutable bool monochromeFrame = false;
+  bool canSnapshotOverlayBackground = false;
+  bool overlayBackgroundAvailable = false;
+  bool sleepPopupShown = false;
+  std::string currentBookPath;
   bool fromTimeout = false;
+  GfxRenderer::Orientation sleepPopupOrientation = GfxRenderer::Orientation::Portrait;
 };

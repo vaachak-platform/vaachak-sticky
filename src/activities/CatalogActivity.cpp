@@ -7,14 +7,13 @@
 #include <Memory.h>
 #include <WiFi.h>
 
-#include "DevMode.h"
-#include "HapticFeedback.h"
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/CatalogScreens.h"
-#include "components/icons/search32.h"
+#include "components/TouchHeaderBackButton.h"
+#include "components/icons/listIcons.h"
 
 void CatalogActivity::onEnter() {
   UiListActivity::onEnter();
@@ -24,12 +23,15 @@ void CatalogActivity::onEnter() {
 
 void CatalogActivity::onExit() {
   Activity::onExit();
-  // fork-local seam: not ours to put down if Developer Mode brought it up.
-  // This branch reboots the device, which with dev mode on reads as a crash.
-  if (WiFi.getMode() != WIFI_MODE_NULL && !devmode::holdsRadio()) {
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
+#ifndef SIMULATOR
+    // Clear Wi-Fi/TLS fragmentation before returning to normal reading.
     silentRestart();
+#endif
+    // Also runs when deep sleep suppresses the restart, or in the simulator.
+    WiFi.mode(WIFI_OFF);
   }
 }
 
@@ -66,6 +68,7 @@ void CatalogActivity::launchWifiSelection() {
   state = State::WIFI_SELECTION;
   requestUpdate();
   startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
+    RenderLock lock;
     if (result.isCancelled)
       wifiSelectionCancelled();
     else
@@ -73,10 +76,10 @@ void CatalogActivity::launchWifiSelection() {
   });
 }
 
-void CatalogActivity::wifiSelectionCancelled() { fail(StrId::STR_WIFI_CONN_FAILED); }
+void CatalogActivity::wifiSelectionCancelled() { fail(StrId::STR_CONNECTION_FAILED); }
 
 void CatalogActivity::launchSearch() {
-  auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_SEARCH), searchPrefill());
+  auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_SEARCH));
   if (!keyboard) {
     LOG_ERR("CAT", "OOM: search keyboard");
     fail(StrId::STR_MEMORY_ERROR);
@@ -85,6 +88,7 @@ void CatalogActivity::launchSearch() {
   state = State::SEARCH_INPUT;
   requestUpdate();
   startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
+    RenderLock lock;
     state = State::BROWSING;
     if (!result.isCancelled)
       performSearch(std::get<KeyboardResult>(result.data).text);
@@ -112,10 +116,10 @@ bool CatalogActivity::handleCustomInput() {
   if (state == State::ERROR) {
     // Back first: a header back tap is also a screen tap, which means Retry here.
     int x = 0, y = 0;
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    if ((mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+         TouchHeaderBackButton::wasTapped(mappedInput, renderer))) {
       onBackButton();
     } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(x, y)) {
-      haptic_feedback::touchAction();
       if (wifiConnected())
         retryBrowse();
       else
@@ -124,17 +128,21 @@ bool CatalogActivity::handleCustomInput() {
     return true;
   }
   if (state == State::CHECK_WIFI || state == State::LOADING) {
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) onBackButton();
+    if ((mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+         TouchHeaderBackButton::wasTapped(mappedInput, renderer)))
+      onBackButton();
     return true;
   }
   // Previous on a searchable list's top row opens search on release. Lists
   // move on press, so latch that press instead of stepping; holding still
   // pages (navigateButtons() drops the latch when the selection moves).
-  if (mappedInput.wasPressed(MappedInputManager::Button::NavPrevious)) {
+  if ((mappedInput.wasPressed(MappedInputManager::Button::Up) ||
+       mappedInput.wasPressed(MappedInputManager::Button::Left))) {
     searchPending = state == State::BROWSING && hasSearch() && nav.selected == 0;
     return searchPending;
   }
-  if (searchPending && mappedInput.wasReleased(MappedInputManager::Button::NavPrevious)) {
+  if (searchPending && (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                        mappedInput.wasReleased(MappedInputManager::Button::Left))) {
     searchPending = false;
     launchSearch();
     return true;
@@ -157,12 +165,15 @@ void CatalogActivity::beginDownload(const std::string& title) {
 }
 
 void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t total) {
+  RenderLock lock;
   downloadProgress = downloaded;
   downloadTotal = total;
   // Home cancels immediately; other configured actions are deferred to the
   // next main-loop pass by the transfer input pump.
-  mappedInput.update(true);
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelDownload = true;
+  mappedInput.update();
+  if ((mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+       TouchHeaderBackButton::wasTapped(mappedInput, renderer)))
+    cancelDownload = true;
   if (mappedInput.wasHomeGesture()) cancelDownload = goHomeAfterCancel = true;
   routeTouch(mappedInput);
   const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
@@ -171,29 +182,49 @@ void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t t
       now - lastProgressUpdateMs >= 5000) {
     lastRenderedPercent = percent;
     lastProgressUpdateMs = now;
-    requestUpdate(true);
+    lock.unlock();
+    requestUpdateAndWait();
   }
 }
 
 HttpDownloader::DownloadError CatalogActivity::downloadFile(const std::string& url, const std::string& dest,
                                                             const std::string& user, const std::string& password,
-                                                            const std::vector<HttpDownloader::Header>& headers) {
-  downloadProgress = downloadTotal = 0;
-  lastRenderedPercent = -1;
-  lastProgressUpdateMs = 0;
+                                                            const std::vector<HttpDownloader::Header>& headers,
+                                                            HttpDownloader::Transport transport) {
+  {
+    RenderLock lock;
+    downloadProgress = downloadTotal = 0;
+    lastRenderedPercent = -1;
+    lastProgressUpdateMs = 0;
+  }
   // Rebuildable SD-font caches can hold tens of KB the TLS session needs for
   // a multi-MB file; release them up front (they repopulate on demand) and
   // refuse to start below the floor. A doomed transfer otherwise dies
   // mid-stream with MEMORY_E, or abort()s on an interior allocation.
-  if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
-  if (ESP.getFreeHeap() < HttpDownloader::MIN_TLS_FREE_HEAP ||
-      ESP.getMaxAllocHeap() < HttpDownloader::MIN_TLS_MAX_ALLOC) {
+  {
+    RenderLock lock;
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
+  }
+  // Match upstream's wolfSSL floor; the certificate-verified Hub installer
+  // uses ESP HTTP and retains its existing, larger handshake reserve.
+  const uint32_t minFreeHeap = transport == HttpDownloader::Transport::WOLFSSL ? 40000 : 64 * 1024;
+  const uint32_t minMaxAlloc = transport == HttpDownloader::Transport::WOLFSSL ? 20000 : 32 * 1024;
+  if (ESP.getFreeHeap() < minFreeHeap || ESP.getMaxAllocHeap() < minMaxAlloc) {
     LOG_ERR("CAT", "Low heap for download (%u free, %u max block)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     return HttpDownloader::HTTP_ERROR;
   }
+  HttpDownloader::DownloadOptions options;
+  options.transport = transport;
+  options.stageAsPart = true;
+  options.checkFreeSpace = true;
+  options.headers = &headers;
+  options.shouldCancel = [this] {
+    onDownloadProgress(downloadProgress, downloadTotal);
+    return cancelDownload;
+  };
   return HttpDownloader::downloadToFile(
       url, dest, [this](size_t downloaded, size_t total) { onDownloadProgress(downloaded, total); }, &cancelDownload,
-      user, password, headers);
+      user, password, options);
 }
 
 void CatalogActivity::finishDownload(const HttpDownloader::DownloadError result) {
@@ -209,15 +240,16 @@ void CatalogActivity::finishDownload(const HttpDownloader::DownloadError result)
 
 void CatalogActivity::screenHeader(UiScreen& screen, const char* title) {
   const bool search = state == State::BROWSING && hasSearch();
-  catalogScreenHeader(screen, renderer, title,
+  catalogScreenHeader(screen, renderer, mappedInput, target, title,
                       search ? freeink::ui::bitmapFromIcon(icon_search_32) : freeink::ui::BitmapRef{},
                       search ? ACTION_SEARCH : freeink::ui::NO_ACTION);
 }
 
-bool CatalogActivity::buildStatusScreen(UiScreen& screen, const bool boldError) {
+bool CatalogActivity::buildStatusScreen(UiScreen& screen, const bool boldError, const bool showDownloadTotal) {
   switch (state) {
     case State::DOWNLOADING:
-      catalogDownloadScreen(screen, statusMessage.c_str(), downloadProgress, downloadTotal, ACTION_CANCEL);
+      catalogDownloadScreen(screen, statusMessage.c_str(), downloadProgress, showDownloadTotal ? downloadTotal : 0,
+                            ACTION_CANCEL);
       break;
     case State::ERROR:
       if (mappedInput.hasTouch()) {

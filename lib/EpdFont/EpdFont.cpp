@@ -3,6 +3,20 @@
 #include <Utf8.h>
 
 #include <algorithm>
+#include <atomic>
+
+namespace {
+// Background font preparation can also perform lookups. Those failures may
+// conservatively disable culling for a foreground run, but cannot race it.
+std::atomic<uint32_t> glyphLookupFailures{0};
+
+const EpdGlyph* recordGlyphLookup(const EpdGlyph* glyph) {
+  if (!glyph) glyphLookupFailures.fetch_add(1, std::memory_order_relaxed);
+  return glyph;
+}
+}  // namespace
+
+uint32_t EpdFont::glyphLookupFailureCount() { return glyphLookupFailures.load(std::memory_order_relaxed); }
 
 void EpdFont::getTextBounds(const char* string, const int startX, const int startY, int* minX, int* minY, int* maxX,
                             int* maxY) const {
@@ -23,14 +37,15 @@ void EpdFont::getTextBounds(const char* string, const int startX, const int star
   uint32_t cp;
   uint32_t prevCp = 0;
   while ((cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&string)))) {
+    if (utf8IsVariationSelector(cp)) continue;
+
     const bool isCombining = utf8IsCombiningMark(cp);
 
     if (!isCombining) {
       cp = applyLigatures(cp, string);
     }
 
-    EpdGlyph solidFallback;
-    const EpdGlyph* glyph = getGlyphMetrics(cp, solidFallback);
+    const EpdGlyph* glyph = getGlyph(cp);
     if (!glyph) {
       // Keep cursor movement stable when a base glyph is missing, but don't attach subsequent
       // combining marks to stale base metrics.
@@ -56,7 +71,7 @@ void EpdFont::getTextBounds(const char* string, const int startX, const int star
     const int glyphBaseX = isCombining ? combiningMark::anchorOver(anchor, lastBaseX, lastBaseLeft, lastBaseWidth,
                                                                    glyph->left, glyph->width)
                                        : lastBaseX;
-    const int glyphBaseY = startY + raiseBy;
+    const int glyphBaseY = startY - raiseBy;
 
     *minX = std::min(*minX, glyphBaseX + glyph->left);
     *maxX = std::max(*maxX, glyphBaseX + glyph->left + glyph->width);
@@ -85,7 +100,7 @@ void EpdFont::getTextDimensions(const char* string, int* w, int* h) const {
 // Split form: the search touches only the codepoint array. See EpdFontData::kernLeftCodepoints.
 static uint8_t lookupKernClassSplit(const uint16_t* codepoints, const uint8_t* classIds, const uint16_t count,
                                     const uint32_t cp) {
-  if (!codepoints || count == 0 || cp > 0xFFFF) {
+  if (!codepoints || !classIds || count == 0 || cp > 0xFFFF) {
     return 0;
   }
   const auto target = static_cast<uint16_t>(cp);
@@ -118,9 +133,9 @@ int8_t EpdFont::getKerning(const uint32_t leftCp, const uint32_t rightCp) const 
   if (utf8IsCjkBreakable(leftCp) || utf8IsCjkBreakable(rightCp)) {
     return 0;
   }
-  if (data->kernHandler) {
-    return data->kernHandler(data->glyphMissCtx, leftCp, rightCp);
-  }
+#if CROSSINK_SCALABLE_FONTS
+  if (data->kerningHandler) return data->kerningHandler(data->glyphMissCtx, leftCp, rightCp);
+#endif
   if (!data->kernMatrix && !data->kernRowOffsets) {
     return 0;
   }
@@ -138,23 +153,24 @@ int8_t EpdFont::getKerning(const uint32_t leftCp, const uint32_t rightCp) const 
                            : lookupKernClass(data->kernRightClasses, data->kernRightEntryCount, rightCp);
   if (rc == 0) return 0;
 
-  // Sparse (built-in fonts): scan the row. Linear rather than binary — rows hold ~15 entries on
-  // average, short enough that the scan measured faster (worst-case mix +11% over dense against
-  // +19% for std::lower_bound), and it should widen on hardware that reads these arrays through
-  // a flash cache, since the scan walks forwards through a cache line.
+  // Built-in fonts use a sparse matrix. Rows are short and ordered by column,
+  // so a forward scan avoids the flash and branch cost of a binary search.
   if (data->kernRowOffsets) {
+    if (!data->kernSparseCols || !data->kernSparseValues || lc > data->kernLeftClassCount ||
+        rc > data->kernRightClassCount) {
+      return 0;
+    }
     const uint16_t begin = data->kernRowOffsets[lc - 1];
     const uint16_t end = data->kernRowOffsets[lc];
     const auto target = static_cast<uint8_t>(rc - 1);
-    const uint8_t* cols = data->kernSparseCols;
     for (uint16_t i = begin; i < end; i++) {
-      if (cols[i] == target) return data->kernSparseValues[i];
-      if (cols[i] > target) break;  // sorted ascending, so past the target means absent
+      if (data->kernSparseCols[i] == target) return data->kernSparseValues[i];
+      if (data->kernSparseCols[i] > target) break;
     }
     return 0;
   }
 
-  // Dense (SD-card fonts, mapped straight out of the .cpfont).
+  // SD-card fonts retain the dense representation mapped from .cpfont files.
   return data->kernMatrix[(lc - 1) * data->kernRightClassCount + (rc - 1)];
 }
 
@@ -169,6 +185,10 @@ static inline bool isArabicPresentationForm(const uint32_t cp) {
 }
 
 uint32_t EpdFont::getLigature(const uint32_t leftCp, const uint32_t rightCp) const {
+#if CROSSINK_SCALABLE_FONTS
+  if (data->ligatureHandler && !isArabicPresentationForm(leftCp) && !isArabicPresentationForm(rightCp))
+    return data->ligatureHandler(data->glyphMissCtx, leftCp, rightCp);
+#endif
   const auto* pairs = data->ligaturePairs;
   const auto count = data->ligaturePairCount;
   if (!pairs || count == 0 || leftCp > 0xFFFF || rightCp > 0xFFFF) {
@@ -194,7 +214,11 @@ uint32_t EpdFont::getLigature(const uint32_t leftCp, const uint32_t rightCp) con
 }
 
 uint32_t EpdFont::applyLigatures(uint32_t cp, const char*& text) const {
-  if (!data->ligaturePairs || data->ligaturePairCount == 0) {
+  if (
+#if CROSSINK_SCALABLE_FONTS
+      !data->ligatureHandler &&
+#endif
+      (!data->ligaturePairs || data->ligaturePairCount == 0)) {
     return cp;
   }
   while (true) {
@@ -211,7 +235,10 @@ uint32_t EpdFont::applyLigatures(uint32_t cp, const char*& text) const {
   return cp;
 }
 
-const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
+const EpdGlyph* EpdFont::findGlyph(const uint32_t cp) const {
+#if CROSSINK_SCALABLE_FONTS
+  if (data->dynamicGlyphHandler) return recordGlyphLookup(data->dynamicGlyphHandler(data->glyphMissCtx, cp));
+#endif
   const int count = data->intervalCount;
   if (count == 0 && !data->glyphMissHandler) return nullptr;
 
@@ -233,13 +260,17 @@ const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
     }
   }
 
-  // Codepoint not in interval table — try on-demand loading (SD card fonts).
-  if (data->glyphMissHandler) {
-    const EpdGlyph* loaded = data->glyphMissHandler(data->glyphMissCtx, cp);
-    if (loaded) return loaded;
+  // SD content sizes deliberately skip page-sized glyph caches. Exact family
+  // lookups must still reach their bounded on-demand loader before fallback.
+  return data->glyphMissHandler ? recordGlyphLookup(data->glyphMissHandler(data->glyphMissCtx, cp)) : nullptr;
+}
+
+const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
+  if (const EpdGlyph* glyph = findGlyph(cp)) {
+    return glyph;
   }
 
-  // The turned comma uses the matching quotation-mark shape when absent.
+  // CrossPoint #3891: use the matching quotation mark when the turned comma is absent.
   if (cp == 0x02BB && hasCodepoint(0x2018)) return getGlyph(0x2018);
 
   if (cp != REPLACEMENT_GLYPH) {
@@ -264,31 +295,4 @@ bool EpdFont::hasCodepoint(const uint32_t cp) const {
     return data->coverageHandler(data->glyphMissCtx, cp);
   }
   return false;
-}
-
-const EpdGlyph* EpdFont::getGlyphMetrics(const uint32_t cp, EpdGlyph& solidFallback) const {
-  if (!syntheticGlyph::isSupported(cp) || hasCodepoint(cp)) return getGlyph(cp);
-
-  // Match the current font's em width and ascender without allocating a bitmap.
-  const EpdGlyph* emGlyph = hasCodepoint('M') ? getGlyph('M') : nullptr;
-  const int ascender = data->ascender > 0 ? data->ascender : 8;
-  const uint16_t advance = emGlyph && emGlyph->advanceX > 0
-                               ? emGlyph->advanceX
-                               : static_cast<uint16_t>(fp4::fromPixel(std::max(1, (ascender * 3 + 3) / 4)));
-  const int advancePx = std::max(1, fp4::toPixel(advance));
-  const bool square = cp == syntheticGlyph::BLACK_SQUARE;
-  const bool symbol = syntheticGlyph::isSymbol(cp);
-  const int emHeight = std::clamp(square ? (ascender * 2 + 2) / 3 : ascender, 1, 255);
-  const int width = std::min(255, square || symbol ? std::min(emHeight, advancePx) : advancePx);
-  const int height = symbol ? width : emHeight;
-  const int left = square || symbol ? std::max(0, (advancePx - width) / 2) : 0;
-  const int top = square || symbol ? height + std::max(0, (ascender - height) / 2) : height;
-  solidFallback = {static_cast<uint8_t>(width),
-                   static_cast<uint8_t>(height),
-                   advance,
-                   static_cast<int16_t>(left),
-                   static_cast<int16_t>(top),
-                   0,
-                   0};
-  return &solidFallback;
 }

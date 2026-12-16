@@ -1,9 +1,8 @@
 #pragma once
 
-#include <ContentVisibility.h>
 #include <CrossPointSettings.h>
 #include <GfxRenderer.h>
-#include <HalGPIO.h>
+#include <HalClock.h>
 #include <HalTiltSensor.h>
 #include <Logging.h>
 
@@ -11,25 +10,35 @@
 #include <cctype>
 #include <string_view>
 
-#include "HapticFeedback.h"
+#include "GlobalActions.h"
 #include "MappedInputManager.h"
-#include "activities/ActivityManager.h"
+#include "ReaderGrayscale.h"
+#include "ReaderStatusBarTapTarget.h"
+#include "ReaderTiltPageTurn.h"
+#include "components/UITheme.h"
 
 namespace ReaderUtils {
 
+constexpr unsigned long SKIP_HOLD_MS = 600;
 constexpr unsigned long GO_HOME_MS = 1000;
-constexpr unsigned long GO_BACK_OR_HOME_MS = GO_HOME_MS;
-constexpr unsigned long SKIP_HOLD_MS = 700;
-constexpr unsigned long BOOKMARK_HOLD_MS = 400;
-constexpr unsigned long BOOKMARK_MESSAGE_DURATION_MS = 2500;
+// Hold duration to delete a row in the bookmark and clipping lists. Shared so the
+// same gesture cannot drift apart between the two lists.
+constexpr unsigned long DELETE_HOLD_MS = 1000;
+constexpr uint8_t STATUS_BAR_TEXT_PADDING = 3;
+// Gap between the top reader bar and the first line of book text.
+constexpr int8_t TOP_STATUS_BAR_TEXT_PADDING = 0;
 
-inline bool gestureAllowsSwipe(const uint8_t gesture) {
-  return gesture == CrossPointSettings::TAP_AND_SWIPE || gesture == CrossPointSettings::SWIPE_ONLY;
+inline bool isNavigationLongPressAction(const uint8_t action) {
+  return action == CrossPointSettings::LONG_MENU_HOME_READER || action == CrossPointSettings::LONG_MENU_BACK_HOME ||
+         action == CrossPointSettings::LONG_MENU_TOGGLE_PAGE_TURN_GESTURES;
 }
 
-inline bool gestureAllowsTap(const uint8_t gesture) {
-  return gesture == CrossPointSettings::TAP_AND_SWIPE || gesture == CrossPointSettings::TAP_ONLY ||
-         gesture == CrossPointSettings::INVERTED_TAP;
+inline bool dispatchNavigationLongPressAction(const uint8_t action) {
+  if (action == CrossPointSettings::LONG_MENU_TOGGLE_PAGE_TURN_GESTURES)
+    return dispatchShortcutAction(CrossPointSettings::TOGGLE_PAGE_TURN_GESTURES);
+  if (!isNavigationLongPressAction(action)) return false;
+  return dispatchShortcutAction(action == CrossPointSettings::LONG_MENU_HOME_READER ? CrossPointSettings::HOME_READER
+                                                                                    : CrossPointSettings::BACK_HOME);
 }
 
 inline bool isRtlBookLanguage(std::string_view tag) {
@@ -40,80 +49,131 @@ inline bool isRtlBookLanguage(std::string_view tag) {
          (first == 'f' && second == 'a');
 }
 
-inline void applyOrientation(GfxRenderer& renderer, const uint8_t orientation) {
+inline GfxRenderer::Orientation toRendererOrientation(const uint8_t orientation) {
   switch (orientation) {
     case CrossPointSettings::ORIENTATION::PORTRAIT:
-      renderer.setOrientation(GfxRenderer::Orientation::Portrait);
-      break;
+      return GfxRenderer::Orientation::Portrait;
     case CrossPointSettings::ORIENTATION::LANDSCAPE_CW:
-      renderer.setOrientation(GfxRenderer::Orientation::LandscapeClockwise);
-      break;
+      return GfxRenderer::Orientation::LandscapeClockwise;
     case CrossPointSettings::ORIENTATION::INVERTED:
-      renderer.setOrientation(GfxRenderer::Orientation::PortraitInverted);
-      break;
+      return GfxRenderer::Orientation::PortraitInverted;
     case CrossPointSettings::ORIENTATION::LANDSCAPE_CCW:
-      renderer.setOrientation(GfxRenderer::Orientation::LandscapeCounterClockwise);
-      break;
+      return GfxRenderer::Orientation::LandscapeCounterClockwise;
     default:
-      break;
+      return GfxRenderer::Orientation::Portrait;
   }
+}
+
+inline void applyOrientation(GfxRenderer& renderer, const uint8_t orientation) {
+  renderer.setOrientation(toRendererOrientation(orientation));
+}
+
+// Vertical position for the readers' full-screen fallback messages (empty chapter,
+// page load error, out of bounds). Derived from the live screen height so the text
+// stays centered in every orientation instead of sitting at a fixed portrait offset.
+inline int messageCenterY(const GfxRenderer& renderer) { return renderer.getScreenHeight() / 2; }
+
+inline bool shouldShowTopStatusBar(const GfxRenderer& renderer) {
+  return UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top, renderer) > 0;
+}
+
+// Night Mode is applied by the display after normal-polarity reader content is
+// rendered. Keep this compatibility helper for existing reader call sites.
+inline bool readerDarkModeEnabled() { return false; }
+
+inline uint8_t readerBackgroundColor() { return readerDarkModeEnabled() ? 0x00 : 0xFF; }
+
+inline bool readerForegroundBlack() { return true; }
+
+inline int getTopStatusBarReservedHeight(const GfxRenderer& renderer) {
+  const int statusBarHeight = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top, renderer);
+  if (statusBarHeight <= 0) {
+    return 0;
+  }
+
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  // Reader layout already includes the bezel margin; reserve only the remainder.
+  return std::max(0, UITheme::getTopStatusBarY(renderer) + statusBarHeight - top);
+}
+
+inline bool bottomStatusBarHasTextLane() {
+  const auto bar = SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom);
+  return !bar.hidden && bar.hasTextItems(halClock.isAvailable());
+}
+
+inline int getReaderFooterReservedHeight(const GfxRenderer& renderer, const bool automaticPageTurnActive) {
+  if (SETTINGS.readerStatusBar(ReaderStatusBarPosition::Bottom).hidden) return SETTINGS.screenMarginVertical;
+  const int statusBarHeight = UITheme::getInstance().getStatusBarHeight(renderer);
+  if (automaticPageTurnActive && !bottomStatusBarHasTextLane()) {
+    const int autoTurnBarHeight =
+        readerStatusBarTotalHeight(ReaderStatusBarPosition::Bottom, true, UITheme::getProgressBarHeight(),
+                                   UITheme::getReaderStatusBarTextHeight(renderer));
+    return std::max(static_cast<int>(SETTINGS.screenMarginVertical),
+                    std::max(statusBarHeight, autoTurnBarHeight) + STATUS_BAR_TEXT_PADDING);
+  }
+  return std::max(static_cast<int>(SETTINGS.screenMarginVertical),
+                  static_cast<int>(statusBarHeight + STATUS_BAR_TEXT_PADDING));
+}
+
+inline uint8_t rotatedOrientation(const uint8_t orientation, const bool clockwise) {
+  return clockwise ? (orientation + 1) % CrossPointSettings::ORIENTATION_COUNT
+                   : (orientation + CrossPointSettings::ORIENTATION_COUNT - 1) % CrossPointSettings::ORIENTATION_COUNT;
+}
+
+inline uint8_t flippedOrientation(const uint8_t orientation) {
+  return (orientation + 2) % CrossPointSettings::ORIENTATION_COUNT;
 }
 
 struct PageTurnResult {
   bool prev;
   bool next;
+  bool fromSideBtn;
   bool fromTilt;
 };
-
-inline PageTurnResult detectPageTurn(const MappedInputManager& input) {
-  const bool usePress = SETTINGS.longPressButtonBehavior == SETTINGS.OFF;
-  const bool tiltNext = SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedForward();
-  const bool tiltPrev = SETTINGS.tiltPageTurn && halTiltSensor.wasTiltedBack();
-  const bool swapFront = input.isNavDirectionSwapped();
-  const auto prevButton = swapFront ? MappedInputManager::Button::Right : MappedInputManager::Button::Left;
-  const auto nextButton = swapFront ? MappedInputManager::Button::Left : MappedInputManager::Button::Right;
-  const auto pageButtonTriggered = [&](const MappedInputManager::Button button) {
-    if (usePress) return input.wasPressed(button);
-    return input.wasLongPressed(button, SKIP_HOLD_MS) || input.wasReleased(button);
-  };
-  const bool prev =
-      tiltPrev || (pageButtonTriggered(MappedInputManager::Button::PageBack) || pageButtonTriggered(prevButton));
-  const bool powerTurn = SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::PAGE_TURN &&
-                         input.wasReleased(MappedInputManager::Button::Power);
-  const bool next = input.homeButtonAction() == HomeButtonAction::NextPage || tiltNext ||
-                    pageButtonTriggered(MappedInputManager::Button::PageForward) || powerTurn ||
-                    pageButtonTriggered(nextButton);
-  return {prev, next, tiltPrev || tiltNext};
-}
 
 struct TouchPageTurn {
   bool prev;
   bool next;
+  bool tapped;
+  int x;
+  int y;
   unsigned long heldMs;
 };
 
 inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const MappedInputManager& input,
-                                         const bool rtlBook = false, const bool invertDirection = false) {
-  TouchPageTurn result{false, false, 0};
-  if (!SETTINGS.touchReaderControls || !input.hasTouch()) {
+                                         const bool rtlBook = false) {
+#if !CROSSINK_APP_CAP_TOUCH
+  (void)renderer;
+  (void)input;
+  (void)rtlBook;
+  return {false, false, false, 0, 0, 0};
+#else
+  TouchPageTurn result{false, false, false, 0, 0, 0};
+  if (!input.hasTouch()) {
     return result;
   }
 
-  // A slow swipe never becomes a long-press chapter skip.
-  const auto dir = input.wasSwipe();
-  if (dir != MappedInputManager::SwipeDir::None) {
-    result.next = dir == (rtlBook != invertDirection ? MappedInputManager::SwipeDir::Right
-                                                     : MappedInputManager::SwipeDir::Left) &&
-                  gestureAllowsSwipe(SETTINGS.pageTurnGesture);
-    result.prev = dir == (rtlBook != invertDirection ? MappedInputManager::SwipeDir::Left
-                                                     : MappedInputManager::SwipeDir::Right) &&
-                  gestureAllowsSwipe(SETTINGS.previousPageGesture);
+  const int width = renderer.getScreenWidth();
+  if (width <= 0) {
     return result;
   }
 
-  const bool nextTaps = gestureAllowsTap(SETTINGS.pageTurnGesture);
-  const bool prevTaps = gestureAllowsTap(SETTINGS.previousPageGesture);
-  if (!nextTaps && !prevTaps) {
+  const auto allowsSwipe = [](const uint8_t gesture) {
+    return gesture == CrossPointSettings::TAP_AND_SWIPE || gesture == CrossPointSettings::SWIPE_ONLY;
+  };
+  const auto allowsTap = [](const uint8_t gesture) {
+    return gesture == CrossPointSettings::TAP_AND_SWIPE || gesture == CrossPointSettings::TAP_ONLY ||
+           gesture == CrossPointSettings::INVERTED_TAP;
+  };
+
+  const auto swipe = input.wasSwipe();
+  if (swipe != MappedInputManager::SwipeDir::None) {
+    if (SETTINGS.disablePageTurnGestures) return result;
+    result.prev = swipe == (rtlBook ? MappedInputManager::SwipeDir::Left : MappedInputManager::SwipeDir::Right) &&
+                  allowsSwipe(SETTINGS.previousPageGesture);
+    result.next = swipe == (rtlBook ? MappedInputManager::SwipeDir::Right : MappedInputManager::SwipeDir::Left) &&
+                  allowsSwipe(SETTINGS.pageTurnGesture);
     return result;
   }
 
@@ -122,32 +182,89 @@ inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const Mapp
   if (!input.wasScreenTapped(x, y)) {
     return result;
   }
+  result.tapped = true;
+  result.x = x;
+  result.y = y;
+  result.heldMs = input.getHeldTime();
+  // wasScreenTapped() already rejects swipe motion. Stationary edge taps stay
+  // available for page turns; readers reserve only enabled status-bar targets.
 
-  const int width = renderer.getScreenWidth();
-  // RTL books and Inverted Tap each reverse the shared zones.
-  const bool inverted =
-      (SETTINGS.pageTurnGesture == CrossPointSettings::INVERTED_TAP ||
-       SETTINGS.previousPageGesture == CrossPointSettings::INVERTED_TAP) != (rtlBook != invertDirection);
-  const bool nextZone = inverted ? x < (width * 2) / 3 : x >= width / 3;
-  result.next = nextZone && nextTaps;
-  result.prev = !nextZone && prevTaps;
-  result.heldMs = gpio.lastTouchHeldMs();
+  // Give the entire page tap area to the sole tap-enabled direction. When
+  // both accept taps, RTL books and Inverted Tap each swap their shared zones.
+  if (SETTINGS.disablePageTurnGestures) return result;
+  const bool nextTaps = allowsTap(SETTINGS.pageTurnGesture);
+  const bool previousTaps = allowsTap(SETTINGS.previousPageGesture);
+  const bool invertedTaps = (SETTINGS.pageTurnGesture == CrossPointSettings::INVERTED_TAP ||
+                             SETTINGS.previousPageGesture == CrossPointSettings::INVERTED_TAP) != rtlBook;
+  const bool nextZone = invertedTaps ? x < (width * 2) / 3 : x >= width / 3;
+  result.next = nextTaps && (!previousTaps || nextZone);
+  result.prev = previousTaps && (!nextTaps || !nextZone);
   return result;
+#endif
 }
 
-inline bool isTouchMenuTap(const GfxRenderer&, const MappedInputManager&) { return false; }
-// Reading controls are reached from the bottom edge; page taps only turn pages.
-inline bool isTouchMenuGesture(const GfxRenderer&, const MappedInputManager&) { return false; }
+inline bool isBottomStatusBarTap(const GfxRenderer& renderer, const int y, const int statusBarHeight) {
+  int orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft;
+  renderer.getOrientedViewableTRBL(&orientedMarginTop, &orientedMarginRight, &orientedMarginBottom,
+                                   &orientedMarginLeft);
+  return ReaderStatusBarTapTarget::containsBottom(y, renderer.getScreenHeight(), orientedMarginBottom, statusBarHeight);
+}
+
+inline bool isTopStatusBarTap(const GfxRenderer& renderer, const int y, const int statusBarHeight) {
+  return ReaderStatusBarTapTarget::containsTop(y, renderer.getScreenHeight(), UITheme::getTopStatusBarY(renderer),
+                                               statusBarHeight);
+}
+
+// Reader menu opens on an upward swipe anywhere on the open
+// page, or a long press of the capacitive home key (a short home tap still goes home).
+inline bool isTouchMenuGesture(const MappedInputManager& input) {
+  // The capacitive Home key is independent from screen touch. Its configured
+  // long-press reader-menu action must still work when screen touch is disabled.
+  return input.wasReaderMenuHold() || (input.hasTouch() && input.wasReaderMenuGesture());
+}
+
+// X4 Pro opens the reader menu with an upward swipe. Its top-edge downward
+// swipe is the opposite gesture and dismisses the menu instead of opening the
+// frontlight panel. Other touch boards retain their existing menu behavior.
+inline bool isTouchMenuDismissGesture(const MappedInputManager& input) {
+  return input.hasTouch() && input.hasHomeKey() && input.wasLightPanelGesture();
+}
+
+inline PageTurnResult detectPageTurn(const MappedInputManager& input) {
+  const auto tilt = detectReaderTiltPageTurn(halTiltSensor, SETTINGS.tiltPageTurn, SETTINGS.tiltNextPageOnly);
+
+  const bool frontPrev = input.wasReleased(MappedInputManager::Button::Left);
+  const bool powerReleased = input.wasReleased(MappedInputManager::Button::Power);
+  const bool shortPowerTurn = SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::PAGE_TURN && powerReleased &&
+                              input.getHeldTime() < SETTINGS.getPowerButtonLongPressDuration();
+  const bool longPowerTurn = SETTINGS.longPwrBtn == CrossPointSettings::SHORT_PWRBTN::PAGE_TURN && powerReleased &&
+                             input.getHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
+  const bool powerTurn = shortPowerTurn || longPowerTurn;
+  const bool frontNext = input.wasReleased(MappedInputManager::Button::Right) || powerTurn;
+
+  // Side-button actions are resolved by ReaderButtonShortcuts in each reader.
+  return {tilt.prev || frontPrev, tilt.next || frontNext, false, tilt.prev || tilt.next};
+}
+
+enum class PageRefresh { Blocking, Async, GrayscaleBase };
 
 // One helper, blocking or deferred: the async form starts the refresh and
 // returns so the caller can overlap CPU work with the panel's refresh time.
 // Async callers must not touch the framebuffer until
 // renderer.waitRefreshComplete() and must rebuild the differential baseline
 // before the next page turn (the tiled grayscale cleanup does).
-inline void displayWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntilFullRefresh, bool async = false) {
-  const auto mode = (pagesUntilFullRefresh <= 1) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
-  if (async) {
+inline void displayWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntilFullRefresh,
+                                    PageRefresh request = PageRefresh::Blocking) {
+  // A negative countdown is reserved for the explicit Refresh Screen shortcut.
+  // Regular cadence cleanup remains a HALF refresh at 1. The X4 retains its
+  // prior clean HALF waveform; other panels use their full waveform.
+  const auto mode = pagesUntilFullRefresh < 0    ? manualScreenRefreshMode()
+                    : pagesUntilFullRefresh <= 1 ? HalDisplay::HALF_REFRESH
+                                                 : HalDisplay::FAST_REFRESH;
+  if (request == PageRefresh::Async) {
     renderer.displayBufferAsync(mode);
+  } else if (request == PageRefresh::GrayscaleBase) {
+    renderer.displayGrayscaleBase(mode);
   } else {
     renderer.displayBuffer(mode);
   }
@@ -156,98 +273,6 @@ inline void displayWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntil
   } else {
     pagesUntilFullRefresh--;
   }
-}
-
-// Display the B/W base of a page whose grayscale pass follows. Panels that
-// combine the base (Paper Mono) defer the activation so base + gray planes go
-// out as one waveform — displaying the base separately makes the gray pass
-// re-drive the whole text body (a visible flash). Other panels display
-// normally. Same refresh-cadence bookkeeping as displayWithRefreshCycle.
-inline void displayBaseWithRefreshCycle(const GfxRenderer& renderer, int& pagesUntilFullRefresh) {
-  if (renderer.grayscaleCapabilities().base != HalDisplay::GrayscaleBase::Combined) {
-    displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
-    return;
-  }
-  const auto mode = (pagesUntilFullRefresh <= 1) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
-  renderer.displayGrayscaleBase(mode);
-  if (pagesUntilFullRefresh <= 1) {
-    pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
-  } else {
-    pagesUntilFullRefresh--;
-  }
-}
-
-// Grayscale anti-aliasing pass. Renders content twice (LSB + MSB) to build
-// the grayscale buffer. Only the content callback is re-rendered — status bars
-// and other overlays should be drawn before calling this.
-// Kept as a template to avoid std::function overhead; instantiated once per reader type.
-template <typename RenderFn>
-void renderAntiAliased(GfxRenderer& renderer, RenderFn&& renderFn) {
-  if (!renderer.storeBwBuffer()) {
-    LOG_ERR("READER", "Failed to store BW buffer for anti-aliasing");
-    // A combined-base panel may still hold a deferred B/W activation; flush it
-    // so the page reaches the panel even without its grays.
-    if (renderer.grayscaleCapabilities().base == HalDisplay::GrayscaleBase::Combined)
-      renderer.cleanupGrayscaleWithFrameBuffer();
-    return;
-  }
-
-  renderer.clearScreen(0x00);
-  renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
-  renderFn();
-  renderer.copyGrayscaleLsbBuffers();
-
-  renderer.clearScreen(0x00);
-  renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
-  renderFn();
-  renderer.copyGrayscaleMsbBuffers();
-
-  renderer.displayGrayBuffer();
-  renderer.setRenderMode(GfxRenderer::BW);
-
-  renderer.restoreBwBuffer();
-}
-
-struct BackNavCallback {
-  void* ctx;
-  void (*fn)(void*);
-};
-
-// Returns true if the back button was consumed (caller should return).
-// Long press (>= GO_BACK_OR_HOME_MS):
-// - default: go to file browser
-// - with backShortToFileBrowser: go home
-// Short press (< GO_BACK_OR_HOME_MS):
-// - default: go home
-// - with backShortToFileBrowser: go to file browser.
-inline bool handleBackNavigation(const MappedInputManager& mappedInput, ActivityManager& activityManager,
-                                 const char* filePath, BackNavCallback goHome) {
-  // The reading surface deliberately has no left-edge swipe-to-exit path: in
-  // swipe page-turn mode a right swipe must page back instead. Home remains
-  // available through the board's dedicated Home gesture/key. Back swipes stay
-  // available in menus and other activities; only this reader-surface handler
-  // ignores them. Physical Back buttons are unaffected: isPressed() is
-  // button-only, and this guard skips just the gesture's own release frame.
-  if (mappedInput.wasBackGesture()) {
-    return false;
-  }
-
-  const bool backTriggered = mappedInput.wasLongPressed(MappedInputManager::Button::Back, GO_BACK_OR_HOME_MS) ||
-                             mappedInput.wasReleased(MappedInputManager::Button::Back);
-  if (!backTriggered) return false;
-
-  if (content::readLaterContent(filePath)) {
-    activityManager.goToReadLater();
-    return true;
-  }
-
-  const bool longPress = mappedInput.getHeldTime() >= GO_BACK_OR_HOME_MS;
-  if (longPress != SETTINGS.backShortToFileBrowser) {
-    activityManager.goToFileBrowser(filePath);
-  } else {
-    goHome.fn(goHome.ctx);
-  }
-  return true;
 }
 
 }  // namespace ReaderUtils

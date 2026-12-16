@@ -7,15 +7,7 @@
 class FontDecompressor {
  public:
   static constexpr uint16_t MAX_PAGE_GLYPHS = 512;
-  static constexpr uint8_t MAX_PAGE_SLOTS = 8;  // One per font/style pair: body R/B/I/BI plus heading sizes
-
-  // Groups a single prewarm will hold in its page buffer. This sizes BOTH of
-  // prewarmCache's stack arrays (neededGroups, groupAlignedTracker) and caps
-  // the counter that indexes them, which is the point of it being one constant:
-  // the three used to be three separate `128` literals that had to agree by
-  // hand, and raising only the cap turned a bounds check into an out-of-bounds
-  // write into groupAlignedTracker.
-  static constexpr uint8_t MAX_PAGE_GROUPS = 128;
+  static constexpr uint8_t MAX_PAGE_SLOTS = 4;
 
   FontDecompressor() = default;
   ~FontDecompressor();
@@ -24,29 +16,25 @@ class FontDecompressor {
   void deinit();
 
   // Returns pointer to decompressed bitmap data for the given glyph.
-  // Checks the page buffer (from prewarm) first, then falls back to the hot group slot.
+  // Checks the page slots (from prewarm) first, then falls back to the hot group slot.
   const uint8_t* getBitmap(const EpdFontData* fontData, const EpdGlyph* glyph, uint32_t glyphIndex);
 
-  // Free all cached data (page buffer + hot group).
+  // Free all cached data (page slots + hot group).
   void clearCache();
 
-  // Pre-scan UTF-8 text and extract needed glyph bitmaps into a flat page buffer.
+  // Pre-scan UTF-8 text and extract needed glyph bitmaps into a flat page slot.
   // Each group is decompressed once into a temp buffer; only needed glyphs are kept.
-  // Returns a count of what could not be loaded; 0 means full success.
-  //
-  // That count MIXES UNITS and is only ever logged, never branched on: glyphs
-  // naming no valid group are counted one apiece, while a group that fails to
-  // allocate or decompress counts once for the group however many glyphs it
-  // would have served. Treat it as "was anything lost", not as a glyph total.
+  // Returns the number of glyphs that couldn't be loaded (0 on full success).
   int prewarmCache(const EpdFontData* fontData, const char* utf8Text);
 
   struct Stats {
+    uint32_t prewarmSlotRefusals = 0;  // Explicit fallback, not a successful page-slot admission.
     uint32_t cacheHits = 0;
     uint32_t cacheMisses = 0;
     uint32_t decompressTimeMs = 0;
     uint16_t uniqueGroupsAccessed = 0;
-    uint32_t pageBufferBytes = 0;  // pageBuffer allocation
-    uint32_t pageGlyphsBytes = 0;  // pageGlyphs lookup table allocation
+    uint32_t pageBufferBytes = 0;  // page slot buffer allocations
+    uint32_t pageGlyphsBytes = 0;  // page slot lookup table allocations
     uint32_t hotGroupBytes = 0;    // current hot group allocation
     uint32_t peakTempBytes = 0;    // largest temp buffer in prewarm
     uint32_t getBitmapTimeUs = 0;  // cumulative getBitmap time (micros)
@@ -60,18 +48,17 @@ class FontDecompressor {
   Stats stats;
   InflateReader inflateReader;
 
-  // Page buffer slots: each style gets its own flat glyph buffer with sorted lookup.
-  // Up to MAX_PAGE_SLOTS font/style pairs can be prewarmed simultaneously.
+  // Page buffers: flat arrays of prewarmed glyph bitmaps with sorted lookup
   struct PageGlyphEntry {
     uint32_t glyphIndex;
     uint32_t bufferOffset;
     uint32_t alignedOffset;  // byte-aligned offset within its decompressed group (set during prewarm pre-scan)
   };
   struct PageSlot {
-    uint8_t* buffer = nullptr;
-    const EpdFontData* fontData = nullptr;
-    PageGlyphEntry* glyphs = nullptr;
-    uint16_t glyphCount = 0;
+    uint8_t* buffer;
+    const EpdFontData* fontData;
+    PageGlyphEntry* glyphs;
+    uint16_t glyphCount;
   };
   PageSlot pageSlots[MAX_PAGE_SLOTS] = {};
   uint8_t pageSlotCount = 0;

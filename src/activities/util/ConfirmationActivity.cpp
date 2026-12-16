@@ -2,52 +2,62 @@
 
 #include <I18n.h>
 
-#include "HalDisplay.h"
 #include "components/UITheme.h"
-
-ConfirmationActivity::ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                           const std::string& heading, const std::string& body, bool acknowledgeOnly)
-    : Activity("Confirmation", renderer, mappedInput), heading(heading), body(body), acknowledgeOnly(acknowledgeOnly) {}
+#include "fontIds.h"
 
 ConfirmationActivity::ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                            const std::string& heading, const std::string& body,
-                                           const std::string& cancel, const std::string& confirm)
+                                           bool ignoreInitialConfirmRelease, bool overrideDisabledReaderTouchscreen)
     : Activity("Confirmation", renderer, mappedInput),
-      heading(heading),
-      body(body),
-      acknowledgeOnly(false),
-      cancelLabel(cancel),
-      confirmLabel(confirm) {}
+      ignoreConfirmRelease(ignoreInitialConfirmRelease),
+      overrideDisabledReaderTouchscreen(overrideDisabledReaderTouchscreen) {
+  popupTitle.reserve(heading.size() + body.size() + 1);
+  popupTitle = heading;
+  if (!heading.empty() && !body.empty()) {
+    popupTitle += ' ';
+  }
+  popupTitle += body;
+}
 
 void ConfirmationActivity::onEnter() {
   Activity::onEnter();
+  if (overrideDisabledReaderTouchscreen) {
+    mappedInput.setReaderTouchscreenOverride(true);
+  }
 
-  // Both texts live inside the dialog: the heading as its caption and the
-  // subject (a book title) as the wrapping headline beneath it. No
-  // pre-truncation — the dialog wraps both to its own width.
-  const char* options[] = {acknowledgeOnly       ? tr(STR_OK_BUTTON)
-                           : cancelLabel.empty() ? tr(STR_CANCEL)
-                                                 : cancelLabel.c_str(),
-                           confirmLabel.empty() ? tr(STR_CONFIRM) : confirmLabel.c_str()};
-  confirmPopup.show(heading.c_str(), body.c_str(), options, acknowledgeOnly ? 1 : 2, 0, [this](int idx) {
+  const char* options[] = {customCancelLabel.empty() ? I18N.get(cancelLabel) : customCancelLabel.c_str(),
+                           customConfirmLabel.empty() ? I18N.get(confirmLabel) : customConfirmLabel.c_str()};
+  confirmPopup.show(popupTitle.c_str(), options, 2, 0, [this](int idx) {
     ActivityResult res;
     res.isCancelled = (idx != 1);
     setResult(std::move(res));
     finish();
   });
+  confirmPopup.setPrimaryOptionIndex(1);
 
   requestUpdate(true);
 }
 
-void ConfirmationActivity::render(RenderLock&& lock) {
-  renderer.clearScreen();
+void ConfirmationActivity::onExit() {
+  if (overrideDisabledReaderTouchscreen) {
+    mappedInput.setReaderTouchscreenOverride(false);
+  }
+  Activity::onExit();
+}
 
+void ConfirmationActivity::render(RenderLock&&) {
   if (confirmPopup.processRender(renderer, mappedInput)) return;
-
-  renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }
 
 void ConfirmationActivity::loop() {
+  if (ignoreConfirmRelease) {
+    const bool confirmReleased = mappedInput.wasReleased(MappedInputManager::Button::Confirm);
+    if (confirmReleased || !mappedInput.isPressed(MappedInputManager::Button::Confirm)) {
+      ignoreConfirmRelease = false;
+      return;
+    }
+  }
+
   if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
 
   // Popup dismissed without a selection (Back button or tap outside): cancel.

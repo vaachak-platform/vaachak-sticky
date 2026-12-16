@@ -2,74 +2,44 @@
 
 #include <HalGPIO.h>
 
-#include "apps_local/readertext/ReaderMenuTrigger.h"
-#include "util/ButtonReleaseGate.h"
-#include "util/HomeButtonInput.h"
-#include "util/RemoteButtonInput.h"
-#include "util/SideButtonActions.h"
+#include <array>
+#include <atomic>
+#include <cstddef>
+
+#include "util/EdgeSlide.h"
+#include "util/ReleaseSuppression.h"
 
 class GfxRenderer;
-namespace freeink {
-namespace ui {
-enum class ScreenEdge : uint8_t;
-}
-}  // namespace freeink
 
 class MappedInputManager {
  public:
-  enum class Button {
-    Back,
-    Confirm,
-    Left,
-    Right,
-    Up,
-    Down,
-    Power,
-    PageBack,
-    PageForward,
-    NavNext,
-    NavPrevious,
-    ScreenLeft,
-    ScreenRight,
-    ScreenUp,
-    ScreenDown
-  };
+  enum class Button { Back, Confirm, Left, Right, Up, Down, Power, PageBack, PageForward };
+  static constexpr size_t BUTTON_COUNT = static_cast<size_t>(Button::PageForward) + 1;
   enum class SwipeDir { None, Left, Right, Up, Down };
-  enum class EdgeSwipe : uint8_t { None, Left, Right, Top, Bottom };
-
-  struct EdgeSwipeContext {
-    bool allowBack = false;
-    bool allowHome = false;
-    bool allowReaderSettings = false;
-    bool allowLightPanel = false;
+  using EdgeSlide = ::EdgeSlide::Direction;
+  struct EdgeSlideProgress {
+    EdgeSlide direction = EdgeSlide::None;
+    int distance = 0;
+    bool finished = false;
+    bool leftEdgeBand = false;
   };
 
-  void setEdgeBackEnabled(bool enabled) { edgeBackEnabled = enabled; }
-  void setEdgeSwipeContext(const EdgeSwipeContext& context) const { edgeContext = context; }
-  const EdgeSwipeContext& edgeSwipeContext() const { return edgeContext; }
-  EdgeSwipe armedEdgeSwipe() const { return edgeTrack.armedEdge; }
-  EdgeSwipe releasedEdgeSwipe() const { return edgeTrack.releasedEdge; }
-  int edgeSwipeAnchorX() const {
-    return edgeTrack.releasedEdge != EdgeSwipe::None ? edgeTrack.releasedAnchorX : edgeTrack.startX;
-  }
-  int edgeSwipeAnchorY() const {
-    return edgeTrack.releasedEdge != EdgeSwipe::None ? edgeTrack.releasedAnchorY : edgeTrack.startY;
-  }
-  bool wasEdgeIndicatorShown() const {
-    return edgeTrack.releasedEdge != EdgeSwipe::None ? edgeTrack.releasedIndicatorShown : edgeTrack.indicatorShown;
-  }
-  void noteEdgeIndicatorShown() const { edgeTrack.indicatorShown = true; }
-  bool wasEdgeFeedbackGiven() const {
-    return edgeTrack.releasedEdge != EdgeSwipe::None ? edgeTrack.releasedFeedbackGiven : edgeTrack.feedbackGiven;
-  }
-  void noteEdgeFeedbackGiven() const {
-    if (edgeTrack.releasedEdge != EdgeSwipe::None) {
-      edgeTrack.releasedFeedbackGiven = true;
-    } else {
-      edgeTrack.feedbackGiven = true;
-    }
-  }
-  void clearEdgeSwipeState() const { edgeTrack = {}; }
+  struct CompletedSwipe {
+    uint8_t contactCount = 0;
+    int startX = 0;
+    int startY = 0;
+    int endX = 0;
+    int endY = 0;
+    SwipeDir direction = SwipeDir::None;
+    unsigned long durationMs = 0;
+  };
+
+  struct CompletedRotation {
+    float degrees = 0.0f;
+    int centerX = 0;
+    int centerY = 0;
+    unsigned long durationMs = 0;
+  };
 
   struct Labels {
     const char* btn1;
@@ -78,259 +48,321 @@ class MappedInputManager {
     const char* btn4;
   };
 
-  MappedInputManager(HalGPIO& gpio, const GfxRenderer& renderer) : gpio(gpio), renderer(renderer) {}
+  // A label can be passed as plain text or as a localized arrow fragment plus
+  // text. The fragment may appear before or after the text, depending on the
+  // locale and the direction of the label.
+  struct Label {
+    enum class Placement { None, Prefix, Suffix };
 
-  // The pump an activity calls only when it BLOCKED the loop (see the download
-  // and sync flows). The gate settles here as well as in
-  // ActivityManager::loop() because those flows are the second path to a
-  // release read: they advance the latch themselves, so a gate settled only by
-  // the activity stack would keep an arm standing for the whole of a blocking
-  // download and swallow the Back that cancels it. settle() is idempotent for
-  // a given frame's edges, so the two paths cannot disagree.
-  //
-  // deferHomeButtonAction is upstream's: a blocking transfer loop keeps the
-  // first configured Home action for the next main-loop pass, while Home stays
-  // visible now so the transfer can still cancel.
-  void update(bool deferHomeButtonAction = false) const;
+    // cppcheck-suppress noExplicitConstructor
+    constexpr Label(const char* text = nullptr) : text(text) {}
+    constexpr Label(const Placement placement, const char* arrow, const char* text)
+        : placement(placement), arrow(arrow), text(text) {}
 
-  // Timed logical actions can remain pending after their physical contact ends.
-  uint32_t nextActionDelayMs(uint32_t now, uint32_t maximum) const;
-  void setGlobalHomeAction(HomeButtonAction action) { homeAction = action; }
-  void setReaderTextContext(bool active) {
-    if (!active) {
-      readerMenuButtons.cancel();
-      readerHomeOwned = false;
+    static constexpr Label withPrefix(const char* arrow, const char* text) {
+      return Label(Placement::Prefix, arrow, text);
     }
-    readerTextContext = active;
-  }
+    static constexpr Label withSuffix(const char* arrow, const char* text) {
+      return Label(Placement::Suffix, arrow, text);
+    }
 
-  // ---- The press/release seam. See util/ButtonReleaseGate.h for the bug.
-  //
-  // An activity that finishes on a PRESS hands the matching RELEASE to
-  // whatever is underneath, which never saw the press. ActivityManager owns
-  // both calls: settleReleaseGate() once per frame before any activity reads
-  // input, and swallowNextReleaseOfHeldButtons() at the moment the activity on
-  // top changes. Apps need neither and must not call them -- an app that
-  // guards its own release with a "did I see the press" flag is solving this
-  // one caller at a time, which is what fifty-five files would otherwise have
-  // to do.
-  //
-  // Power is deliberately NOT covered. Its release is consumed outside the
-  // activity stack (sleep in main.cpp, the frontlight double-click window), so
-  // an arm on it could swallow a sleep, and nothing in src/ finishes an
-  // activity on a Power press.
-  void settleReleaseGate() const;
-  void swallowNextReleaseOfHeldButtons() const;
-  // For logging and tests only.
-  uint8_t heldReleaseGateMask() const { return releaseGate.armedMask(); }
-#if FREEINK_CAP_TOUCH
-  // X4 Pro delays a single power click until its frontlight double-click window
-  // expires. The main loop supplies that one-frame event here.
-  void setPowerConfirmClickFrame(const bool clicked) { powerConfirmClickFrame = clicked; }
+    Placement placement = Placement::None;
+    const char* arrow = nullptr;
+    const char* text = nullptr;
+  };
+
+  explicit MappedInputManager(HalGPIO& gpio, const GfxRenderer& renderer) : gpio(gpio), renderer(renderer) {}
+
+  // Enable/disable reader-specific front button mapping.
+  // Call with true in reader activity onEnter(), false in onExit().
+  void setReaderMode(bool enabled) { readerMode = enabled; }
+  // Menus follow the screen rotation independently of reader page-turn preferences.
+  // Publish while holding RenderLock, before drawing can temporarily rotate the renderer.
+  void setMenuMode(bool enabled);
+  bool isMenuMode() const { return navigationContext.load(std::memory_order_relaxed) & MENU_MODE; }
+  void setPowerAsConfirmInReaderMode(bool enabled) { powerAsConfirmInReaderMode = enabled; }
+#if CROSSINK_APP_CAP_TOUCH
+  void setReaderTouchscreenOverride(bool enabled) { readerTouchscreenOverride = enabled; }
+  void setTouchscreenRecoveryOverride(bool enabled) { touchscreenRecoveryOverride = enabled; }
+  bool isTouchscreenRecoveryOverrideEnabled() const { return touchscreenRecoveryOverride; }
+#else
+  constexpr void setReaderTouchscreenOverride(bool) {}
+  constexpr void setTouchscreenRecoveryOverride(bool) {}
+  constexpr bool isTouchscreenRecoveryOverrideEnabled() const { return false; }
 #endif
-  bool injectRemoteClick(RemoteButton button);
-  bool claimRemoteCommand();
-  bool injectRemoteAction(SideButtonAction action);
-  bool remotePowerClick() const { return remoteInput.button == RemoteButton::Power; }
-  bool hasRemoteClick() const { return remoteInput.used; }
-  void claimRemoteFrame() { remoteInput.used = true; }
-  void resetRemoteInput() { remoteInput.reset(); }
+
+  void update() const;
+  void suppressNextBackRelease() { releaseSuppression.suppressBack(); }
+  void suppressNextConfirmRelease() { releaseSuppression.suppressConfirm(); }
+  void suppressNextPowerRelease() { releaseSuppression.suppressPower(); }
+  void suppressNextSideRelease(Button button);
+  void suppressNextFrontRelease(Button button);
+  void suppressNextPowerConfirmRelease() { releaseSuppression.suppressPowerConfirm(); }
+  bool isPowerReleaseSuppressed() const { return releaseSuppression.isPowerReleaseSuppressed(); }
   bool wasPressed(Button button) const;
   bool wasReleased(Button button) const;
-  // Held navigation has no fresh GPIO press edge to produce feedback.
-  void navigationRepeatFeedback() const;
-  // One-shot threshold event while the button is down; consumes its release.
-  bool wasLongPressed(Button button, unsigned long thresholdMs) const;
-  // A press action owns the following release as well.
-  void suppressNextRelease(Button button) const;
-  bool consumeSuppressedRelease() const;
+  void injectRelease(Button button) const { injectedReleases[static_cast<size_t>(button)] = true; }
+  bool hasInjectedRelease(Button button) const { return injectedReleases[static_cast<size_t>(button)]; }
+  void clearInjectedReleases() const { injectedReleases.fill(false); }
   bool isPressed(Button button) const;
+  // Physical state is intentionally independent of release suppression. Use it
+  // when a destination activity must consume the release of the button that
+  // opened it.
+  bool isPhysicalPressed(Button button) const;
+  const GfxRenderer& getRenderer() const { return renderer; }
+  enum class RowTouch : uint8_t { None, Down, Tap };
+#if CROSSINK_APP_CAP_TOUCH
   bool hasTouch() const;
-  bool isTouchscreenLocked() const;
+  bool hasTouchHardware() const;
+  // Multi-touch follows the same touch gate as all other screen input,
+  // so it cannot bypass the Disable Touchscreen setting.
+  bool supportsMultiTouch() const;
+  bool getTwoFingerTouch(int& x1, int& y1, int& x2, int& y2) const;
+  bool wasCompletedMultiTouchSwipe(CompletedSwipe& swipe) const;
+  bool wasCompletedMultiTouchRotation(CompletedRotation& rotation) const;
+  // Report a side-band drag while held and once on release/cancellation.
+  bool getEdgeSlideProgress(EdgeSlideProgress& progress);
+  void resetEdgeSlide() { edgeSlideSide = EdgeSlide::None; }
+  // True on boards with a capacitive home key (X4 Pro), where the bottom-edge
+  // up-swipe is the reader-menu gesture rather than the exit-to-home gesture.
+  // The Home key has its own reader lock setting, so it remains available when
+  // "Disable Touchscreen" turns off only screen touch input.
+  bool hasHomeKey() const { return hasHomeKeyHardware(); }
+  // Capability is deliberately separate from this reader-only input gate so
+  // Home-key layouts remain available while the key is locked on reader pages.
+  bool isHomeButtonLockedInReader() const;
   bool wasScreenTapped(int& x, int& y) const;
-  // Immediate press edge for drag handles, without the row-selection dwell.
-  bool wasScreenTouchPressed(int& x, int& y) const;
-  bool wasScreenTouchDown(int& x, int& y) const;
-  // One-shot long-press from the SDK touch classifier, fired WHILE the finger
-  // is still down (stationary contact held past the SDK threshold). Consuming
-  // it suppresses the remainder of the contact — its continued hold and its
-  // release edge — so the ensuing finger lift can't also tap-dismiss the popup
-  // the long-press opened. The SDK owns that latch and self-clears it once the
-  // contact ends.
+  // Also reports how long the finger was held before release.
+  bool wasScreenTapped(int& x, int& y, unsigned long& heldMs) const;
+  bool isScreenTouchLongPress(int& x, int& y, unsigned long thresholdMs) const;
   bool wasScreenLongPress(int& x, int& y) const;
-  // A hold the SDK's classifier missed, delivered as an ordinary tap.
-  //
-  // InputManager::wasTouchTap has NO duration gate (InputManager.cpp:643): it
-  // asks for a release edge, an unsuppressed single contact and no motion past
-  // the release slop, and a stationary finger held for five seconds satisfies
-  // all four. The long press is the WEAKER signal -- touchLongPressEvent is set
-  // only when an update() happens to run while the finger is still down and
-  // past TOUCH_LONG_PRESS_MS (:1220), and it is cleared at the top of every
-  // update() (:507). An app that blocks its own loop -- an e-ink repaint, or a
-  // page of BMP thumbnails decoded off the card -- can miss that window
-  // outright, and then the lift arrives as a plain tap.
-  //
-  // Harmless while tap and hold mean the same thing. Not harmless on a grid
-  // where a tap acts and a hold offers to delete: there the missed hold does
-  // the one thing the user was reaching past, with no confirmation.
-  //
-  // Ask this AFTER wasScreenTapped() has reported a tap -- that call is what
-  // latches the duration, through rememberTouchHeldTime(). True means route it
-  // as a hold.
-  bool tapWasHeldLong() const;
-  // The fork's screen-hold threshold. Deliberately the same 500ms the SDK's
-  // classifier uses for touchLongPressEvent, so the two agree about what a hold
-  // is -- but held HERE because the SDK's own TOUCH_LONG_PRESS_MS is private
-  // and this fork does not patch the submodule to read it.
-  //
-  // If the SDK ever retunes its value, this must move with it. The two drifting
-  // apart is not a crash: it is holds classifying one way in the SDK and the
-  // other way here, on exactly the screens where tap and hold do different
-  // things. A gap, named so the next person sees it.
-  static constexpr unsigned long SCREEN_HOLD_MS = 500;
-  // fork-local: ignore the remainder of the in-progress contact -- its hold
-  // and its release edge -- via the SDK's suppression latch. For apps that do
-  // their own hold timing against geometry outside the interaction buffer
-  // (Minesweeper's flag hold): after the hold fires, the finger lift must not
-  // also arrive as a tap. The SDK self-clears once the contact ends.
-  void swallowCurrentTouch() const;
+  bool wasScreenTouchDown(int& x, int& y) const;
+  bool isScreenTouchTapCandidate(int& x, int& y, unsigned long& heldMs) const;
   bool isScreenTouchHeld(int& x, int& y) const;
+  // Ignore the remainder of the active contact when a touch-down action
+  // replaces the current activity before the finger lifts.
+  void suppressCurrentTouchContact() {
+    suppressNextTouchTap();
+    gpio.suppressTouchContact();
+#ifdef SIMULATOR
+    suppressSimulatedTouchContact = simulatorTouch.pressed || simulatorTouch.releasedThisFrame;
+#endif
+  }
+  bool wasItemTapped(int& id) const;
+  bool wasItemTouchedDown(int& id) const;
+  bool wasTabTapped(int& id) const;
+  bool wasTabTouchedDown(int& id) const;
+  bool wasCoverTapped(int& id) const;
+  bool wasCoverTouchedDown(int& id) const;
   // Raw release edge, also true when the contact ended in a swipe or drag-off
   // (which wasScreenTapped never reports). InputSnapshot builders forward it
   // off-target so FreeInkUI routing clears its pressed-element state.
   bool wasScreenTouchReleased() const;
   bool wasTapInRect(int x, int y, int width, int height) const;
-
-  // Combined touch interaction for a band of equal rows with caller-supplied
-  // geometry — the shared hit-test for lists the theme helpers above do not
-  // cover (custom row heights, option prompts, menus). Down = a held
-  // tap-candidate is on a row (update the selection highlight); Tap = a tap
-  // released on one (activate). rowHeight limits the hit to the top rowHeight
-  // px of each step (0 = the full step, no gap band).
-  enum class RowTouch : uint8_t { None, Down, Tap };
+  bool wasListItemTapped(int& index, int itemCount, int selectedIndex, int listTop, int listHeight,
+                         bool hasSubtitle) const;
+  bool wasListItemTouchedDown(int& index, int itemCount, int selectedIndex, int listTop, int listHeight,
+                              bool hasSubtitle) const;
+  bool isListItemTouchLongPressed(int& index, int itemCount, int selectedIndex, int listTop, int listHeight,
+                                  bool hasSubtitle, unsigned long thresholdMs) const;
+  void suppressNextTouchTap() { suppressTouchTap = true; }
   RowTouch rowTouch(int& row, int top, int rowStep, int rowCount, int xStart = 0, int xEnd = INT32_MAX,
                     int rowHeight = 0) const;
-  // Horizontal variant for side-by-side button pairs (confirmation prompts).
   RowTouch colTouch(int& col, int left, int colStep, int colCount, int yStart, int yEnd, int colWidth = 0) const;
-
   SwipeDir wasSwipe() const;
-  // Back = left-to-right swipe anchored at the left edge. Public so swipe-mode
-  // page turns (reader) can exclude it from a plain SwipeDir::Right.
-  bool wasBackGesture() const;
-  // Home-key boards use a short Home-key tap to exit; their bottom-edge swipe
-  // is intentionally unused. Other boards retain the bottom-edge Home gesture.
-  // The reader menu remains on its existing top-edge gesture and middle tap.
+  bool wasSwipeWithPoints(SwipeDir& direction, int& startX, int& startY, int& endX, int& endY) const;
+  bool wasLeftEdgeGesture() const;
+  // An upward swipe that starts in the lower edge band.
+  bool wasBottomEdgeUpSwipe() const;
+  // Exit-to-home intent. Boards with a capacitive home key (X4 Pro) use the
+  // key's press edge; everywhere else it's the bottom-edge up-swipe.
   bool wasHomeGesture() const;
-  // Configured one-frame action, independent of the gesture that triggered it.
-  HomeButtonAction homeButtonAction() const { return homeAction; }
-  SideButtonAction sideButtonAction() const { return sideEvent.action; }
-  SideButtonKey sideButtonKey() const { return sideEvent.key; }
-  void resetHomeButtonInput() const {
-    homeButtonInput.reset();
-    deferredHomeAction = HomeButtonAction::Ignore;
-  }
+  // Deliver a delayed capacitive Home-key tap through the usual activity route.
+  void queueDeferredHomeGesture() { deferredHomeGesture = true; }
+  void clearDeferredHomeGesture() const { deferredHomeGesture = false; }
+  // Contextual menu intent: X4 Pro and Picco use the bottom-edge up-swipe;
+  // other boards keep the top-edge down-swipe.
   bool wasMenuGesture() const;
-  // Bottom-edge up-swipe as the reader-menu gesture (SHOW_READER_MENU's Swipe
-  // Up option). Only meaningful on home-key boards, where Home lives on the
-  // key and the bottom edge is free; elsewhere the same swipe is the Home
-  // gesture and this returns false.
-  bool wasReaderMenuSwipeUp() const;
-  // Reader bottom sheet: bottom edge or configured Home action, independent of the legacy menu style.
-  bool wasReaderTextSettingsGesture() const;
-  // Top-edge down-swipe opens the light panel when the active board actually
-  // has a frontlight. ActivityManager consumes it before activity input.
+  // Frontlight quick panel: top-edge down-swipe on X4 Pro and Picco.
   bool wasLightPanelGesture() const;
+  // Full-screen vertical reader gestures. These preserve each board's existing
+  // action mapping, but intentionally do not apply to reader submenus or lists.
+  bool wasReaderMenuGesture() const;
+  bool wasReaderHomeGesture() const;
+  bool wasReaderLightPanelGesture() const;
+  // Reader-menu shortcut: a long press of the capacitive home key.
+  bool wasReaderMenuHold() const;
+#else
+  constexpr bool hasTouch() const { return false; }
+  constexpr bool hasTouchHardware() const { return false; }
+  constexpr bool supportsMultiTouch() const { return false; }
+  constexpr bool getTwoFingerTouch(int&, int&, int&, int&) const { return false; }
+  constexpr bool wasCompletedMultiTouchSwipe(CompletedSwipe&) const { return false; }
+  constexpr bool wasCompletedMultiTouchRotation(CompletedRotation&) const { return false; }
+  constexpr bool getEdgeSlideProgress(EdgeSlideProgress&) { return false; }
+  constexpr void resetEdgeSlide() {}
+  constexpr bool hasHomeKey() const { return false; }
+  constexpr bool isHomeButtonLockedInReader() const { return false; }
+  constexpr bool wasScreenTapped(int&, int&) const { return false; }
+  constexpr bool wasScreenTapped(int&, int&, unsigned long&) const { return false; }
+  constexpr bool isScreenTouchLongPress(int&, int&, unsigned long) const { return false; }
+  constexpr bool wasScreenLongPress(int&, int&) const { return false; }
+  constexpr bool wasScreenTouchDown(int&, int&) const { return false; }
+  constexpr bool isScreenTouchTapCandidate(int&, int&, unsigned long&) const { return false; }
+  constexpr bool isScreenTouchHeld(int&, int&) const { return false; }
+  constexpr void suppressCurrentTouchContact() {}
+  constexpr bool wasItemTapped(int&) const { return false; }
+  constexpr bool wasItemTouchedDown(int&) const { return false; }
+  constexpr bool wasTabTapped(int&) const { return false; }
+  constexpr bool wasTabTouchedDown(int&) const { return false; }
+  constexpr bool wasCoverTapped(int&) const { return false; }
+  constexpr bool wasCoverTouchedDown(int&) const { return false; }
+  constexpr bool wasScreenTouchReleased() const { return false; }
+  constexpr bool wasTapInRect(int, int, int, int) const { return false; }
+  constexpr bool wasListItemTapped(int&, int, int, int, int, bool) const { return false; }
+  constexpr bool wasListItemTouchedDown(int&, int, int, int, int, bool) const { return false; }
+  constexpr bool isListItemTouchLongPressed(int&, int, int, int, int, bool, unsigned long) const { return false; }
+  constexpr void suppressNextTouchTap() {}
+  constexpr RowTouch rowTouch(int&, int, int, int, int = 0, int = INT32_MAX, int = 0) const { return RowTouch::None; }
+  constexpr RowTouch colTouch(int&, int, int, int, int, int, int = 0) const { return RowTouch::None; }
+  constexpr SwipeDir wasSwipe() const { return SwipeDir::None; }
+  constexpr bool wasSwipeWithPoints(SwipeDir& direction, int&, int&, int&, int&) const {
+    direction = SwipeDir::None;
+    return false;
+  }
+  constexpr bool wasLeftEdgeGesture() const { return false; }
+  constexpr bool wasBottomEdgeUpSwipe() const { return false; }
+  constexpr bool wasHomeGesture() const { return false; }
+  constexpr void queueDeferredHomeGesture() {}
+  constexpr void clearDeferredHomeGesture() const {}
+  constexpr bool wasMenuGesture() const { return false; }
+  constexpr bool wasLightPanelGesture() const { return false; }
+  constexpr bool wasReaderMenuGesture() const { return false; }
+  constexpr bool wasReaderHomeGesture() const { return false; }
+  constexpr bool wasReaderLightPanelGesture() const { return false; }
+  constexpr bool wasReaderMenuHold() const { return false; }
+#endif
+  // Directions for tabbed menus, derived from the physical button layout.
+  Button menuButton(Button direction) const;
+  // Upper increases on vertical layouts; right increases on horizontal layouts.
+  Button sliderIncreaseButton() const;
+  Button sliderDecreaseButton() const { return sliderIncreaseButton() == Button::Up ? Button::Down : Button::Up; }
+  // Non-consuming: queued edges, held keys/fingers, or input in this frame.
+  bool hasPendingActivity() const;
+  bool wasAnyPressed() const;
+  bool wasAnyReleased() const;
   unsigned long getHeldTime() const;
-  const GfxRenderer& getRenderer() const { return renderer; }
-  Labels mapLabels(const char* back, const char* confirm, const char* previous, const char* next) const;
-  // Maps four screen-direction labels onto the two physical front-button roles
-  // using the same live-orientation transform as ScreenLeft/Right/Up/Down.
-  Labels mapDirectionalLabels(const char* back, const char* confirm, const char* left, const char* right,
-                              const char* up, const char* down) const;
+  uint32_t buttonSampleTime() const;
+  // True when the current navigation context swaps the logical front navigation buttons.
+  bool isFrontNavButtonSwapActive() const;
+  Label withBackArrow(const char* text) const;
+  Label withPreviousPageArrow(const char* text) const;
+  Label withNextPageArrow(const char* text) const;
+  const char* resolveLabel(Label label) const;
+  Labels mapLabels(Label back, Label confirm, Label previous, Label next) const;
   // Returns the raw front button index that was pressed this frame (or -1 if none).
   int getPressedFrontButton() const;
+  // Returns the raw front button index that was released this frame (or -1 if none).
+  int getReleasedFrontButton() const;
+  bool isFrontButtonPressed(uint8_t buttonIndex) const;
 
-  // True when the control axis is flipped relative to the physical buttons: always on touch boards,
-  // or when button-only boards opt in, while the screen is currently INVERTED / LANDSCAPE_CCW.
-  [[nodiscard]] bool isNavDirectionSwapped() const;
+#ifdef SIMULATOR
+  void simulatorInjectPress(Button button);
+  void simulatorInjectRelease(Button button);
+  void simulatorClearInputFrame();
+#if CROSSINK_APP_CAP_TOUCH
+  void simulatorInjectTouchDown(int x, int y);
+  void simulatorInjectTouchMove(int x, int y);
+  void simulatorInjectTouchRelease(int x, int y);
+#endif
+#endif
 
  private:
-  bool remoteInputAvailable() const;
-  bool edgeBackEnabled = true;
-  mutable SideButtonEvent sideEvent{};
-  mutable SideButtonEvent deferredSideEvent{};
   HalGPIO& gpio;
-  // Logical-to-physical button mapping depends on what the user is actually looking at: when the
-  // screen is rendered rotated, the directional buttons must flip to match. The renderer is the only
-  // authority on the *live* orientation (the reader rotates it and restores portrait on exit), so we
-  // read it here instead of CrossPointSettings.orientation, which is just the persisted reader
-  // preference and stays "rotated" even while portrait UI like home/settings is on screen.
   const GfxRenderer& renderer;
-
-  Button mapScreenDirection(Button button) const;
-  Labels mapFrontLabels(const char* back, const char* confirm, const char* left, const char* right) const;
-  bool mapButton(Button button, bool (HalGPIO::*fn)(uint8_t) const) const;
-  // The ONE place a physical button index is read. Every logical button in
-  // mapButton() -- including the recursive Nav*/Screen* forms and the
-  // settings-driven front-button remap -- bottoms out here, so the release
-  // gate covers all of them by construction rather than by a list that has to
-  // be kept in step.
-  bool readButton(uint8_t buttonIndex, bool (HalGPIO::*fn)(uint8_t) const) const;
-  // The buttons the gate may arm: the six the activity stack navigates with.
-  static constexpr uint8_t GATED_BUTTONS[] = {HalGPIO::BTN_BACK,  HalGPIO::BTN_CONFIRM, HalGPIO::BTN_LEFT,
-                                              HalGPIO::BTN_RIGHT, HalGPIO::BTN_UP,      HalGPIO::BTN_DOWN};
-  // SDK edge classification (fui::edgeSwipe) + the shared decode/held-time
-  // bookkeeping; the wrappers below give each edge its board meaning.
-  bool wasEdgeSwipe(freeink::ui::ScreenEdge edge) const;
-  bool wasTopEdgeDownSwipe() const;
-  bool wasBottomEdgeUpSwipe() const;
-  // Fetch the pending swipe (if any) and map both endpoints to logical screen coords
-  bool decodeSwipe(int& sx, int& sy, int& ex, int& ey) const;
-  void updateEdgeSwipeTracking() const;
-  EdgeSwipe classifyEdgeSwipeMotion(int sx, int sy, int cx, int cy, bool releaseCheck) const;
-  bool edgeSwipeRetained(EdgeSwipe edge, int sx, int sy, int cx, int cy) const;
-
-  struct EdgeTrackState {
-    bool tracking = false;
+  bool readerMode = false;
+  static constexpr uint8_t MENU_MODE = 4;
+  // One atomic snapshot keeps the input context and its stable screen rotation together.
+  std::atomic<uint8_t> navigationContext{0};
+  uint8_t menuOrientation() const { return navigationContext.load(std::memory_order_relaxed) & (MENU_MODE - 1); }
+  bool powerAsConfirmInReaderMode = false;
+#if CROSSINK_APP_CAP_TOUCH
+  bool usesFrontlightSwipeLayout() const;
+  bool readerTouchscreenOverride = false;
+  bool touchscreenRecoveryOverride = false;
+  EdgeSlide edgeSlideSide = EdgeSlide::None;
+  int edgeSlideStartX = 0;
+  int edgeSlideStartY = 0;
+  int edgeSlideLastX = 0;
+  int edgeSlideLastY = 0;
+  bool edgeSlideQualified = false;
+#endif
+  mutable ReleaseSuppression releaseSuppression;
+  mutable uint8_t suppressedFrontReleases = 0;
+#ifdef SIMULATOR
+  mutable uint8_t suppressedSimulatedFrontReleases = 0;
+#endif
+  mutable bool suppressPhysicalUpRelease = false;
+  mutable bool suppressPhysicalDownRelease = false;
+  static constexpr size_t LABEL_BUFFER_SIZE = 128;
+  mutable std::array<std::array<char, LABEL_BUFFER_SIZE>, 4> labelBuffers{};
+  // One-frame synthetic releases let a chord route through the existing
+  // activity navigation path without allocating an event object.
+  mutable std::array<bool, BUTTON_COUNT> injectedReleases{};
+#if CROSSINK_APP_CAP_TOUCH
+  mutable bool suppressTouchTap = false;
+  mutable bool deferredHomeGesture = false;
+#endif
+#ifdef SIMULATOR
+  std::array<bool, BUTTON_COUNT> simulatorPressed{};
+  std::array<bool, BUTTON_COUNT> simulatorReleased{};
+  std::array<bool, BUTTON_COUNT> simulatorHeld{};
+  std::array<unsigned long, BUTTON_COUNT> simulatorPressStart{};
+  std::array<unsigned long, BUTTON_COUNT> simulatorReleasedHeldTime{};
+#if CROSSINK_APP_CAP_TOUCH
+  struct SimulatorTouch {
+    bool pressed = false;
+    bool pressedThisFrame = false;
+    bool releasedThisFrame = false;
+    bool longPressFired = false;
     int startX = 0;
     int startY = 0;
-    int curX = 0;
-    int curY = 0;
-    unsigned long startMs = 0;
-    EdgeSwipe armedEdge = EdgeSwipe::None;
-    bool armedBeforeTimeout = false;
-    bool indicatorShown = false;
-    bool feedbackGiven = false;
-    EdgeSwipe releasedEdge = EdgeSwipe::None;
-    int releasedAnchorX = 0;
-    int releasedAnchorY = 0;
-    bool releasedIndicatorShown = false;
-    bool releasedFeedbackGiven = false;
+    int currentX = 0;
+    int currentY = 0;
+    unsigned long startedAt = 0;
   };
-  mutable EdgeSwipeContext edgeContext{};
-  mutable EdgeTrackState edgeTrack{};
-#if FREEINK_CAP_TOUCH
-  bool wasPowerConfirmClick() const;
+  mutable SimulatorTouch simulatorTouch;
+  mutable bool suppressSimulatedTouchContact = false;
 #endif
-  void rememberTouchHeldTime() const;
-  // Mutable for the same reason touchHeldOverride* below are: every read
-  // accessor on this class is const and the bookkeeping rides along with them.
-  mutable ButtonReleaseGate releaseGate;
+#endif
 
-  mutable RemoteButtonInput remoteInput;
-  mutable HomeButtonInput homeButtonInput;
-  mutable HomeButtonAction homeAction = HomeButtonAction::Ignore;
-  bool readerTextContext = false;
-  mutable bool readerHomeOwned = false;
-  mutable readertext::MenuButtonInput readerMenuButtons;
-  mutable HomeButtonAction deferredHomeAction = HomeButtonAction::Ignore;
+  bool mapButton(Button button, bool (HalGPIO::*fn)(uint8_t) const) const;
+  bool wasPhysicallyReleased(Button button) const;
+  void expireReleaseSuppressions() const;
+  uint8_t mappedSideButtonFor(Button button) const;
+  uint8_t mappedFrontButtonFor(Button button) const;
+  bool shouldUsePowerAsConfirmFallback() const;
+  bool shouldMirrorPowerAsConfirmHold() const;
+#if CROSSINK_APP_CAP_TOUCH
+  bool touchInputEnabled() const;
+  bool hasHomeKeyHardware() const;
+  bool wasBackGesture() const;
+  bool wasTopEdgeDownSwipe() const;
+  // Fetch the pending swipe (if any) and map both endpoints to logical screen coords.
+  bool decodeSwipe(int& sx, int& sy, int& ex, int& ey) const;
+  bool listItemFromPoint(int x, int y, int& index, int itemCount, int selectedIndex, int listTop, int listHeight,
+                         bool hasSubtitle) const;
+  bool wasRegistryTargetTapped(uint8_t kind, int& id) const;
+  bool wasRegistryTargetTouchedDown(uint8_t kind, int& id) const;
+  bool wasFrontButtonHintTapped(uint8_t buttonIndex) const;
+  bool wasFrontButtonHintTouchedDown(uint8_t buttonIndex) const;
+  void rememberTouchHeldTime() const;
   mutable bool touchHeldOverrideValid = false;
   mutable unsigned long touchHeldOverrideMs = 0;
   mutable unsigned long touchHeldOverrideAt = 0;
-  mutable uint16_t longPressFiredButtons = 0;
-  mutable uint16_t suppressedReleaseButtons = 0;
-  mutable uint8_t suppressedNavigationReleases = 0;
-#if FREEINK_CAP_TOUCH
-  bool powerConfirmClickFrame = false;
+#else
+  constexpr bool wasBackGesture() const { return false; }
+  constexpr bool wasFrontButtonHintTapped(uint8_t) const { return false; }
+  constexpr bool wasFrontButtonHintTouchedDown(uint8_t) const { return false; }
 #endif
 };

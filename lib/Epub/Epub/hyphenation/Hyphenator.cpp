@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <vector>
 
 #include "HyphenationCommon.h"
@@ -24,31 +25,12 @@ struct Iso639Mapping {
 };
 static constexpr Iso639Mapping kIso639Mappings[] = {{"eng", "en"}, {"fra", "fr"}, {"fre", "fr"}, {"deu", "de"},
                                                     {"ger", "de"}, {"rus", "ru"}, {"spa", "es"}, {"ita", "it"},
-                                                    {"ukr", "uk"}, {"swe", "sv"}, {"fin", "fi"}};
+                                                    {"ukr", "uk"}, {"swe", "sv"}, {"por", "pt"}, {"pol", "pl"}};
 
 // Maps a BCP-47 or ISO 639-2 language tag to a language-specific hyphenator.
 const LanguageHyphenator* hyphenatorForLanguage(const std::string& langTag) {
-  if (langTag.empty()) return nullptr;
-
-  // Extract primary subtag and normalize to lowercase (e.g., "en-US" -> "en", "ENG" -> "en").
-  std::string primary;
-  primary.reserve(langTag.size());
-  for (char c : langTag) {
-    if (c == '-' || c == '_') break;
-    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    primary.push_back(c);
-  }
-  if (primary.empty()) return nullptr;
-
-  // Normalize ISO 639-2 three-letter codes to two-letter equivalents.
-  for (const auto& mapping : kIso639Mappings) {
-    if (primary == mapping.iso639_2) {
-      primary = mapping.iso639_1;
-      break;
-    }
-  }
-
-  return getLanguageHyphenatorForPrimaryTag(primary);
+  char primary[3];
+  return Hyphenator::primaryLanguageTag(langTag, primary) ? getLanguageHyphenatorForPrimaryTag(primary) : nullptr;
 }
 
 // Maps a codepoint index back to its byte offset inside the source word.
@@ -84,7 +66,7 @@ std::vector<Hyphenator::BreakInfo> buildExplicitBreakInfos(const std::vector<Cod
 
 bool isSegmentSeparator(const uint32_t cp) { return isExplicitHyphen(cp) || isApostrophe(cp); }
 
-void appendSegmentPatternBreaks(const std::vector<CodepointInfo>& cps, const LanguageHyphenator* hyphenator,
+void appendSegmentPatternBreaks(const std::vector<CodepointInfo>& cps, const LanguageHyphenator& hyphenator,
                                 const bool includeFallback, std::vector<Hyphenator::BreakInfo>& outBreaks) {
   size_t segStart = 0;
 
@@ -96,31 +78,23 @@ void appendSegmentPatternBreaks(const std::vector<CodepointInfo>& cps, const Lan
     }
 
     if (i > segStart) {
-      const size_t segmentSize = i - segStart;
-      std::vector<size_t> segIndexes;
-      if (hyphenator) {
-        const std::vector<CodepointInfo> segment(cps.begin() + segStart, cps.begin() + i);
-        segIndexes = hyphenator->breakIndexes(segment);
-      }
+      std::vector<CodepointInfo> segment(cps.begin() + segStart, cps.begin() + i);
+      auto segIndexes = hyphenator.breakIndexes(segment);
 
       if (includeFallback && segIndexes.empty()) {
-        const size_t minPrefix = hyphenator ? hyphenator->minPrefix() : LiangWordConfig::kDefaultMinPrefix;
-        const size_t minSuffix = hyphenator ? hyphenator->minSuffix() : LiangWordConfig::kDefaultMinSuffix;
-        segIndexes.reserve(segmentSize);
-        for (size_t idx = minPrefix; idx + minSuffix <= segmentSize; ++idx) {
+        const size_t minPrefix = hyphenator.minPrefix();
+        const size_t minSuffix = hyphenator.minSuffix();
+        for (size_t idx = minPrefix; idx + minSuffix <= segment.size(); ++idx) {
           segIndexes.push_back(idx);
         }
       }
 
-      outBreaks.reserve(outBreaks.size() + segIndexes.size());
       for (const size_t idx : segIndexes) {
-        assert(idx > 0 && idx < segmentSize);
-        if (idx == 0 || idx >= segmentSize) continue;
+        assert(idx > 0 && idx < segment.size());
+        if (idx == 0 || idx >= segment.size()) continue;
         const size_t cpIdx = segStart + idx;
         if (cpIdx < cps.size()) {
-          if (!utf8ThaiBoundaryAllowed(cps[cpIdx - 1].value, cps[cpIdx].value)) continue;
-          const bool thai = utf8IsThai(cps[cpIdx - 1].value) || utf8IsThai(cps[cpIdx].value);
-          outBreaks.push_back({cps[cpIdx].byteOffset, !thai});
+          outBreaks.push_back({cps[cpIdx].byteOffset, true});
         }
       }
     }
@@ -216,8 +190,8 @@ std::vector<Hyphenator::BreakInfo> Hyphenator::breakOffsets(const std::string& w
     //                                            @13 Satelliten|sys  (+hyphen)
     //                                            @16 Satellitensys|tems  (+hyphen)
     //   Result: 6 sorted break points; the line-breaker picks the widest prefix that fits.
-    if (hyphenator || includeFallback) {
-      appendSegmentPatternBreaks(cps, hyphenator, includeFallback && !hyphenator, explicitBreakInfos);
+    if (hyphenator) {
+      appendSegmentPatternBreaks(cps, *hyphenator, /*includeFallback=*/false, explicitBreakInfos);
     }
     // Also add apostrophe contraction breaks when present (e.g. "l'état-major"
     // has both an explicit hyphen and an apostrophe that can independently break).
@@ -235,8 +209,8 @@ std::vector<Hyphenator::BreakInfo> Hyphenator::breakOffsets(const std::string& w
   // applied regardless of whether a language hyphenator is available.
   if (hasApostropheLikeSeparator) {
     std::vector<BreakInfo> segmentedBreaks;
-    if (hyphenator || includeFallback) {
-      appendSegmentPatternBreaks(cps, hyphenator, includeFallback, segmentedBreaks);
+    if (hyphenator) {
+      appendSegmentPatternBreaks(cps, *hyphenator, includeFallback, segmentedBreaks);
     }
     appendApostropheContractionBreaks(cps, segmentedBreaks);
     sortAndDedupeBreakInfos(segmentedBreaks);
@@ -253,7 +227,6 @@ std::vector<Hyphenator::BreakInfo> Hyphenator::breakOffsets(const std::string& w
   if (includeFallback && indexes.empty()) {
     const size_t minPrefix = hyphenator ? hyphenator->minPrefix() : LiangWordConfig::kDefaultMinPrefix;
     const size_t minSuffix = hyphenator ? hyphenator->minSuffix() : LiangWordConfig::kDefaultMinSuffix;
-    indexes.reserve(cps.size());
     for (size_t idx = minPrefix; idx + minSuffix <= cps.size(); ++idx) {
       indexes.push_back(idx);
     }
@@ -266,16 +239,13 @@ std::vector<Hyphenator::BreakInfo> Hyphenator::breakOffsets(const std::string& w
   std::vector<Hyphenator::BreakInfo> breaks;
   breaks.reserve(indexes.size());
   for (const size_t idx : indexes) {
-    // Thai spacing vowels precede their base; dependent vowels/tones follow it.
-    // Emergency wrapping must keep those clusters intact in both EPUB engines.
-    if (idx > 0 && idx < cps.size() && !utf8ThaiBoundaryAllowed(cps[idx - 1].value, cps[idx].value)) continue;
     // CJK characters can break without inserting a visible hyphen.
     // Check the codepoint at the break position: if it's a CJK character,
     // no hyphen is needed since CJK scripts don't use hyphenation.
     bool needsHyphen = true;
-    if (idx < cps.size() && (utf8IsCjkBreakable(cps[idx].value) || utf8IsThai(cps[idx].value))) {
+    if (idx < cps.size() && utf8IsCjkBreakable(cps[idx].value)) {
       needsHyphen = false;
-    } else if (idx > 0 && (utf8IsCjkBreakable(cps[idx - 1].value) || utf8IsThai(cps[idx - 1].value))) {
+    } else if (idx > 0 && utf8IsCjkBreakable(cps[idx - 1].value)) {
       needsHyphen = false;
     }
     breaks.push_back({byteOffsetForIndex(cps, idx), needsHyphen});
@@ -285,4 +255,33 @@ std::vector<Hyphenator::BreakInfo> Hyphenator::breakOffsets(const std::string& w
 }
 
 void Hyphenator::setPreferredLanguage(const std::string& lang) { cachedHyphenator_ = hyphenatorForLanguage(lang); }
-uintptr_t Hyphenator::cacheIdentity() { return reinterpret_cast<uintptr_t>(cachedHyphenator_); }
+
+// A bounded normalization path shared by the reader, cache key and manager.
+bool Hyphenator::primaryLanguageTag(const std::string& lang, char out[3]) {
+  char primary[4] = {};
+  size_t length = 0;
+  for (char c : lang) {
+    if (c == '-' || c == '_') break;
+    if (length == 3) return false;
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (c < 'a' || c > 'z') return false;
+    primary[length++] = c;
+  }
+  if (length == 3) {
+    for (const auto& mapping : kIso639Mappings) {
+      if (!std::strcmp(primary, mapping.iso639_2)) {
+        std::memcpy(out, mapping.iso639_1, 3);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (length != 2) return false;
+  std::memcpy(out, primary, 3);
+  return true;
+}
+
+uint32_t Hyphenator::patternIdentity(const std::string& lang) {
+  char primary[3];
+  return primaryLanguageTag(lang, primary) ? getLanguagePatternIdentity(primary) : 0;
+}
