@@ -16,6 +16,8 @@
 #include "CrossPointSettings.h"
 #include "HapticFeedback.h"
 #include "OpdsServerStore.h"
+#include "activities/browser/OpdsBookBrowserActivity.h"
+#include "activities/settings/OpdsServerListActivity.h"
 #include "apps_local/Shelf.h"
 #include "apps_local/readertext/ReaderMenuTrigger.h"
 #include "apps_local/ui/ToyboxFonts.h"
@@ -620,7 +622,15 @@ void ActivityManager::goToLibrary() {
   }
 }
 
-void ActivityManager::goToBrowser() { goHome(); }
+void ActivityManager::goToBrowser() {
+  const auto& servers = OPDS_STORE.getServers();
+  // Skip the catalog picker when there's only one catalog
+  if (servers.size() == 1) {
+    replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, servers[0]));
+  } else {
+    replaceActivity(std::make_unique<OpdsServerListActivity>(renderer, mappedInput, true));
+  }
+}
 
 void ActivityManager::goToPlugins(bool) { goHome(); }
 

@@ -1,6 +1,7 @@
 #include "OpdsServerStore.h"
 
 #include <Logging.h>
+#include <HalStorage.h>
 #include <ObfuscationUtils.h>
 
 #include <algorithm>
@@ -81,4 +82,18 @@ const OpdsServer* OpdsServerStore::getServer(size_t index) const {
     return nullptr;
   }
   return &servers[index];
+}
+
+// Vaachak's built-in catalogs, the same ones Vaachak OS offers on the X4.
+// Standard Ebooks' full OPDS catalog needs a Patrons Circle login, so the
+// free new-releases feed is the default; a patron can add the full feed
+// (https://standardebooks.org/feeds/opds) with their email as the username.
+bool OpdsServerStore::seedDefaultCatalogs() {
+  if (Storage.exists(getFilePath())) return false;
+  auto& store = PersistableStore<OpdsServerStore>::getInstance();
+  store.servers.clear();
+  store.servers.push_back({"Project Gutenberg", "https://www.gutenberg.org/ebooks.opds/", "", ""});
+  store.servers.push_back({"Standard Ebooks", "https://standardebooks.org/feeds/atom/new-releases", "", ""});
+  LOG_DBG("OPS", "Seeding built-in catalogs");
+  return store.saveToFile();
 }
