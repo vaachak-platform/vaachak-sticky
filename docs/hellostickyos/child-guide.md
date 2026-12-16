@@ -43,4 +43,4 @@ Tap the goal banner on Home to see what counts toward unlocking games. You may b
 
 Choose a game and tap **How to play** to see the rules. From a game, **Back** usually returns to that game’s Play screen. You can keep reading or studying during quiet hours.
 
-The shelf has Picross, Wordle, Connect Four, Tower of Hanoi, 24 Math, Coord Battleship, Spelling Duel, and Spy Cipher.
+The shelf has Picross, Wordle, Connect Four, Tower of Hanoi, Sudoku, Minesweeper, Memory, 24 Math, Coord Battleship, Spelling Duel, and Spy Cipher.

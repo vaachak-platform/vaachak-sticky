@@ -29,6 +29,9 @@ jobs:
           bash host-tests/docsclaims/run.sh
           python -B host-tests/wallpack/test_wallpack.py
           sh host-tests/today/run.sh
+          sh host-tests/sudoku/run.sh
+          sh host-tests/minesweeper/run.sh
+          sh host-tests/vaachak-apps/run.sh
 
       - name: Install PlatformIO and build dependencies
         run: |

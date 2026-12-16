@@ -26,8 +26,12 @@
 #include "pet/PetActivity.h"
 #include "picross/PicrossActivity.h"
 #include "today/TodayActivity.h"
+#include "vaachakapps/VaachakAppsActivity.h"
 #include "tools/ToolsActivity.h"
 #include "toyboxgames/hanoi/HanoiActivity.h"
+#include "toyboxgames/memory/MemoryActivity.h"
+#include "sudoku/SudokuActivity.h"
+#include "minesweeper/MinesweeperActivity.h"
 #include "ui/ExtraIcons.h"
 #include "ui/GameMenuIcons.h"
 #include "ui/NavigationIcons.h"
@@ -44,6 +48,12 @@ constexpr shelf::Item kGames[] = {
      "Drop one piece at a time. Make a line of four of your pieces across, down, or diagonally before your opponent."},
     {"TOWER OF HANOI", &navicons::Apps32, &HanoiActivity::create, "Tower of Hanoi",
      "Move the stack to another peg. Move only one disk at a time and always place a smaller disk on a larger one.", true},
+    {"SUDOKU", &gameicons::Sudoku40, &SudokuActivity::create, "Sudoku",
+     "Fill every row, column and 3x3 box with the digits 1 to 9, each once.", true},
+    {"MINESWEEPER", &gameicons::Minesweeper40, &MinesweeperActivity::create, "Minesweeper",
+     "Open every square that has no mine. A number tells you how many mines touch that square.", true},
+    {"MEMORY", &navicons::Cards32, &MemoryActivity::create, "Memory",
+     "Turn two cards at a time and find every matching pair.", true},
     {"24 MATH", &navicons::Calculator32, &hellosticky::Math24Activity::create, "24 Math",
      "Combine the four numbers using addition, subtraction, multiplication, or division. Use each number once to make 24."},
     {"COORD BATTLESHIP", &gameicons::Battleship40, &hellosticky::CoordBattleshipActivity::create, "Coord Battleship",
@@ -57,6 +67,10 @@ constexpr shelf::Item kGames[] = {
 constexpr shelf::Item kApps[] = {
     {"TODAY", &navicons::Calendar32, &TodayActivity::create, "Today",
      "The day's mantra, its Panchang entry and the next calendar events, from the Vaachak files on the SD card."},
+    {"GITA QUOTE", &navicons::BookOpen32, &GitaQuoteActivity::create, "Gita Quote",
+     "A quote from the Bhagavad Gita for each day, from QUOTES.TXT in /VAACHAK/APPS/BGQUOTE."},
+    {"UNIT CONVERTER", &navicons::Calculator32, &UnitsActivity::create, "Unit Converter",
+     "Convert length, weight, temperature, volume, speed and data, plus your own rows from UNITS.TXT."},
     {"FLASHCARDS", &navicons::Cards32, &FlashcardsActivity::create},
     {"GRADE 6 TUTOR", &navicons::BookOpen32, &hellosticky::Grade6TutorActivity::create},
     {"VOICE STUDIO", &extra_mic_32, &hellosticky::createVoiceStudio},
