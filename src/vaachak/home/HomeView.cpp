@@ -58,26 +58,6 @@ void label(const GfxRenderer& r, int font, int x, int y, int w, int h, const cha
   r.drawText(font, right ? x + w - tw : x, ty, fitted.c_str(), black, style);
 }
 
-void drawBattery(const GfxRenderer& r, int right, int y, int h, int pct) {
-  constexpr int iconW = 22, iconH = 11;
-  const int iconX = right - iconW - 3;
-  const int iconY = y + (h - iconH) / 2;
-  r.drawRect(iconX, iconY, iconW, iconH, 1, true);
-  r.fillRect(iconX + iconW, iconY + 3, 3, iconH - 6, true);
-  if (pct >= 0) {
-    const int fill = (iconW - 4) * std::min(pct, 100) / 100;
-    if (fill > 0) r.fillRect(iconX + 2, iconY + 2, fill, iconH - 4, true);
-  }
-  char text[8];
-  if (pct >= 0) {
-    std::snprintf(text, sizeof(text), "%d%%", std::min(pct, 100));
-  } else {
-    std::snprintf(text, sizeof(text), "--");
-  }
-  const int tw = r.getTextWidth(kMetaFont, text);
-  label(r, kMetaFont, iconX - 8 - tw, y, tw, h, text, true);
-}
-
 void drawCard(const GfxRenderer& r, const Box& b, const Data& d, bool focused) {
   // Always dark, as on the X4; a white frame inside the edge shows focus.
   r.fillRect(b.x, b.y, b.w, b.h, true);
@@ -199,7 +179,7 @@ Layout layout(const GfxRenderer& renderer) {
 void draw(const GfxRenderer& r, const Layout& l, const Data& d, const int selected) {
   const int headerH = r.getLineHeight(kHeaderFont);
   label(r, kHeaderFont, l.left, l.headerY, l.width / 2, headerH, tr(STR_CROSSINK), true, EpdFontFamily::BOLD);
-  drawBattery(r, l.left + l.width, l.headerY, headerH, d.battery);
+  vaachak::drawBattery(r, l.left + l.width, l.headerY, headerH, d.battery);
   r.fillRect(l.left, l.ruleY, l.width, kRule, true);
 
   label(r, kMetaFont, l.left, l.todayY, l.width, r.getLineHeight(kMetaFont), d.todayLine.c_str(), true);

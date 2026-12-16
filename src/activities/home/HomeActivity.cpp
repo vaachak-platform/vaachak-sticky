@@ -44,6 +44,7 @@
 #include "fontIds.h"
 #include "vaachak/VaachakCategoryActivity.h"
 #include "vaachak/common/SdText.h"
+#include "vaachak/today/PanchangLookup.h"
 #include "vaachak/today/TodayCore.h"
 
 namespace {
@@ -522,10 +523,8 @@ void HomeActivity::loadVaachakHome() {
     std::snprintf(line, sizeof(line), "%s, %d %s %d", kWeek[today::weekday(date)], day, kMonth[(month - 1) % 12],
                   year);
     d.todayLine = line;
-    char path[64];
-    std::snprintf(path, sizeof(path), "%s/Y%04d.TXT", today::kPanchangDir, year);
     today::Panchang p;
-    if (today::panchangFor(vaachak::readLines(path), date, p) && !p.tithi.empty()) {
+    if (vaachak::findPanchang(date, p) && !p.tithi.empty()) {
       d.todayLine.append(" \xC2\xB7 ").append(p.tithi);
     }
   } else {

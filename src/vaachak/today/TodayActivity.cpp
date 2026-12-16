@@ -1,5 +1,7 @@
 #include "TodayActivity.h"
 
+#include "PanchangLookup.h"
+
 #include <HalStorage.h>
 #include <strings.h>
 
@@ -25,9 +27,7 @@ void TodayActivity::onEnter() {
   const int wd = today::weekday(date);
   if (!today::mantraFor(vaachak::readLines(today::kMantraPath), wd, mantra)) mantra = today::builtinMantra(wd);
 
-  char path[64];
-  std::snprintf(path, sizeof(path), "%s/Y%04d.TXT", today::kPanchangDir, date.year);
-  hasPanchang = today::panchangFor(vaachak::readLines(path), date, panchang);
+  hasPanchang = vaachak::findPanchang(date, panchang);
 
   events.clear();
   events.reserve(today::kMaxEvents);

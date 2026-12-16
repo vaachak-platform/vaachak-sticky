@@ -7,8 +7,8 @@
 
 namespace vaachak {
 
-// Lines of a text file of at most `cap` bytes; empty when it is missing.
-std::vector<std::string> readLines(const char* path, size_t cap = 64 * 1024);
+// Lines of a text file, read in chunks up to `cap` bytes; empty when it is missing.
+std::vector<std::string> readLines(const char* path, size_t cap = 256 * 1024);
 
 // Today's local date. False (and 2026-01-01) when the clock is not set.
 bool localDate(int& year, int& month, int& day);
