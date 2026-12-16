@@ -382,6 +382,9 @@
             <button class="tab-trigger" role="tab" data-tab="wifi" onclick="switchTab('wifi')">
               <i class="ph ph-wifi-high"></i><span>Wi-Fi</span>
             </button>
+            <button class="tab-trigger" role="tab" data-tab="catalogs" onclick="switchTab('catalogs')">
+              <i class="ph ph-books"></i><span>Catalogs</span>
+            </button>
             <button class="tab-trigger" role="tab" data-tab="services" onclick="switchTab('services')">
               <i class="ph ph-cloud-arrow-down"></i><span>Dịch vụ & Plugin</span>
             </button>
@@ -414,8 +417,11 @@
             <div id="wifi-container"></div>
           </div>
 
-          <div id="tab-pane-services" class="tab-pane" role="tabpanel">
+          <div id="tab-pane-catalogs" class="tab-pane" role="tabpanel">
             <div id="opds-container"></div>
+          </div>
+
+          <div id="tab-pane-services" class="tab-pane" role="tabpanel">
             <div id="plugin-container"></div>
           </div>
 
@@ -699,7 +705,7 @@
 
   function initTabFromHash() {
     const hash = (location.hash || '').replace('#', '').trim();
-    const validTabs = ['reader', 'display', 'controls', 'system', 'wifi', 'services'];
+    const validTabs = ['reader', 'display', 'controls', 'system', 'wifi', 'catalogs', 'services'];
     if (hash && validTabs.includes(hash)) {
       switchTab(hash);
     }
@@ -1019,10 +1025,13 @@
 
   function renderOpdsSection() {
     const container = document.getElementById('opds-container');
-    let html = '<div class="card"><h2>OPDS Servers</h2>';
+    let html = '<div class="card"><h2>Catalogs</h2>' +
+      '<p style="color:var(--label-color);">OPDS catalogs the Sticky can browse and download from: ' +
+      'Project Gutenberg and Standard Ebooks come built in. Standard Ebooks Patrons Circle members can add ' +
+      'https://standardebooks.org/feeds/opds with their email as the username.</p>';
 
     if (opdsServers.length === 0) {
-      html += '<p style="color:var(--label-color);text-align:center;">No OPDS servers configured</p>';
+      html += '<p style="color:var(--label-color);text-align:center;">No catalogs yet</p>';
     } else {
       opdsServers.forEach(function(srv, idx) {
         html += renderOpdsServer(srv, idx);
@@ -1030,7 +1039,7 @@
     }
 
     html += '<div style="margin-top:12px;text-align:center;">' +
-      '<button class="btn-small btn-add" onclick="addOpdsServer()">+ Add Server</button>' +
+      '<button class="btn-small btn-add" onclick="addOpdsServer()">+ Add catalog</button>' +
     '</div></div>';
     container.innerHTML = html;
   }

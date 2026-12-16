@@ -26,6 +26,7 @@
 #if FREEINK_CAP_BLE_HID_HOST
 #endif
 #include "activities/util/IntervalSelectionActivity.h"
+#include "OpdsServerListActivity.h"
 #include "apps_local/tools/FontManagementActivity.h"
 #include "apps_local/ui/PixelMenuTheme.h"
 #include "apps_local/ui/SettingsArt.h"
@@ -277,6 +278,7 @@ void SettingsActivity::rebuildSettingsLists() {
                             SettingInfo::Action(StrId::STR_HOME_BUTTON, SettingAction::HomeButton));
   }
   systemSettings.push_back(SettingInfo::Action(StrId::STR_WIFI_NETWORKS, SettingAction::Network));
+  systemSettings.push_back(SettingInfo::Action(StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser));
 #if FREEINK_CAP_BLE_HID_HOST || defined(SIMULATOR)
   systemSettings.push_back(SettingInfo::Action(StrId::STR_BT_PAGE_TURNER, SettingAction::Bluetooth));
 #endif
@@ -818,6 +820,13 @@ void SettingsActivity::toggleCurrentSetting() {
                                [this](const ActivityResult&) {
                                  rebuildSettingsLists();
                                });
+        break;
+      case SettingAction::OPDSBrowser:
+        if (auto activity = makeUniqueNoThrow<OpdsServerListActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), resultHandler);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: OpdsServerListActivity");
+        }
         break;
       case SettingAction::About:
         if (auto activity = makeUniqueNoThrow<AboutActivity>(renderer, mappedInput)) {

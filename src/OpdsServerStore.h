@@ -28,7 +28,16 @@ class OpdsServerStore : public PersistableStore<OpdsServerStore> {
   friend class PersistableStore<OpdsServerStore>;
 
  public:
-  static OpdsServerStore& getInstance() { return PersistableStore<OpdsServerStore>::getLoadedInstance(); }
+  static OpdsServerStore& getInstance() {
+    // The first time the device has no catalog file, start with Vaachak's
+    // built-in catalogs (see seedDefaultCatalogs()).
+    static const bool seeded = seedDefaultCatalogs();
+    (void)seeded;
+    return PersistableStore<OpdsServerStore>::getLoadedInstance();
+  }
+  // Writes Project Gutenberg and Standard Ebooks to a new catalog file.
+  // Leaves an existing file, even an empty one, as the reader left it.
+  static bool seedDefaultCatalogs();
   static const char* getFilePath() { return "/.crosspoint/opds.json"; }
   void toJson(JsonDocument& doc) const;
   bool fromJson(JsonVariantConst doc);
