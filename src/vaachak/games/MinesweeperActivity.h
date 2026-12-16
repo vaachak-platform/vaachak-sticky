@@ -21,7 +21,7 @@ class MinesweeperActivity final : public Activity {
     int cell = 0;
     vaachak::Box status, dig, flag, newGame;
   };
-  minesweeper::Game game;
+  minesweeper::Game game{};
   int cursorC = 0, cursorR = 0;
   bool flagMode = false;
 

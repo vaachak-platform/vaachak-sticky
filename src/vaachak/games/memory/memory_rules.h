@@ -43,7 +43,7 @@ inline void reset(Game& g, int size, Rnd rnd) {
   g.size = (uint8_t)size;
   g.a = g.b = -1;
   const int n = cellsFor(size), pairs = pairsFor(size);
-  uint8_t deck[MAXC];
+  uint8_t deck[MAXC] = {};
   for (int i = 0; i < pairs * 2; i++) deck[i] = (uint8_t)(i / 2);
   for (int i = pairs * 2 - 1; i > 0; i--) {
     const int j = (int)(rnd() % (uint32_t)(i + 1));

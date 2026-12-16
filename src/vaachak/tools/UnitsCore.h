@@ -3,6 +3,7 @@
 // the typed value and the conversions. Freestanding C++17 so host-tests can
 // run it without the device.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -173,10 +174,7 @@ struct Entry {
 
  private:
   int digits() const {
-    int n = 0;
-    for (char ch : text)
-      if (ch >= '0' && ch <= '9') n++;
-    return n;
+    return static_cast<int>(std::count_if(text.begin(), text.end(), [](char ch) { return ch >= '0' && ch <= '9'; }));
   }
 };
 

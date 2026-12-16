@@ -24,7 +24,7 @@ class SudokuActivity final : public Activity {
     vaachak::Box notes, erase, undo, hint, level, newGame;
   };
   sudoku::Game game;
-  sudoku::Workspace work;  // generator scratch, about 1.1 KB; lives with the activity
+  sudoku::Workspace work{};  // generator scratch, about 1.1 KB; lives with the activity
   sudoku::Level level = sudoku::Level::Easy;
   int cursor = 40;
   bool notesMode = false;

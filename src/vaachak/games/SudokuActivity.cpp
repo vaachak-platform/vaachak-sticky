@@ -21,11 +21,11 @@ struct Save {
 void SudokuActivity::onEnter() {
   Activity::onEnter();
   // Save is about 0.4 KB: a heap block keeps it off the loop task's stack.
-  auto save = std::unique_ptr<Save>(new (std::nothrow) Save());
-  if (save && vaachak::loadBlob(kSaveName, save.get(), sizeof(Save)) && save->version == kSaveVersion &&
-      save->game.solvedFlag == 0) {
-    game = save->game;
-    level = static_cast<sudoku::Level>(save->level % sudoku::kLevelCount);
+  auto saved = std::unique_ptr<Save>(new (std::nothrow) Save());
+  if (saved && vaachak::loadBlob(kSaveName, saved.get(), sizeof(Save)) && saved->version == kSaveVersion &&
+      saved->game.solvedFlag == 0) {
+    game = saved->game;
+    level = static_cast<sudoku::Level>(saved->level % sudoku::kLevelCount);
   } else {
     newGame();
   }
