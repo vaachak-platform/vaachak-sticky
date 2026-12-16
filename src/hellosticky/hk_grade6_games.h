@@ -108,7 +108,7 @@ class Math24Activity final : public Activity {
       const bool focused = (focusIdx == i);
       bento::drawRoundRect(renderer, b.x, b.y, b.w, b.h, 12, (picked || focused) ? 4 : 2, true);
       if (picked) {
-        bento::drawMiniBow(renderer, b.x + b.w - 18, b.y);
+        bento::drawMiniBadge(renderer, b.x + b.w - 18, b.y);
       }
       char numBuf[16];
       formatVal(vals[i], numBuf, sizeof(numBuf));

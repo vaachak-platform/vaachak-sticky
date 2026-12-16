@@ -1,6 +1,6 @@
-name: HelloStickyOS CI
+name: CI
 
-# FORK CHANGE: Verify the HelloStickyOS device targets on pull requests.
+# Verify the Sticky device targets on pull requests.
 on:
   pull_request:
     branches: [main]

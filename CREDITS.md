@@ -21,6 +21,6 @@
 
 ## Artwork and component terms
 
-The HelloStickyOS Home illustration was created by the project maintainer with an LLM. The source identifies a Hello Kitty character reference. [Hello Kitty is a Sanrio character](https://www.sanrio.com/pages/sanrio-intellectual-property-info).
+Vaachak's splash, sleep and Home pictures (an open book, a moon and stars) are original line drawings made by `tools_local/build_vaachak_art.py`, set in Bitter (SIL Open Font License).
 
 The repository's [MIT license](LICENSE) preserves the CrossPoint Reader and CrossPlay copyright notices. The [third-party notices](THIRD-PARTY-NOTICES.md), [component license files](licenses/), and vendored notices record separate terms for libraries, ports, fonts, dictionaries, and assets. Keep the applicable notices with source, resource, and firmware distributions.

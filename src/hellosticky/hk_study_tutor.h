@@ -37,8 +37,8 @@ inline void applyStationeryChrome(GfxRenderer& r, bool withCornerBows = true) {
   const int m = 8;
   bento::drawRoundRect(r, m, m, w - 2 * m, h - 2 * m, 12, 1, true);
   if (withCornerBows) {
-    bento::drawMiniBow(r, m + 16, m + 14);
-    bento::drawMiniBow(r, w - m - 17, m + 14);
+    bento::drawMiniBadge(r, m + 16, m + 14);
+    bento::drawMiniBadge(r, w - m - 17, m + 14);
   }
 }
 

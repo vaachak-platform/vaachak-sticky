@@ -296,7 +296,7 @@ void build(toybox::Screen& s, const Model& m, Work& w, Palette* palette, bool li
   }
   if (!m.resourcesReady) {
     requiredresources::build(s, "/sd/apps/pet-v2/", Back, w.button,
-                             "Copy the HelloSticky PET resource pack to your SD card, then reopen PET Room.");
+                             "Copy the Vaachak PET resource pack to your SD card, then reopen PET Room.");
     return;
   }
   const bool setupView = m.view == pet::View::New || m.view == pet::View::Info || m.view == pet::View::Rules;
