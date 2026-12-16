@@ -6,7 +6,9 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
-#include <vector>
+
+#include "reader/EpubReaderMenuModel.h"
+#include "util/FrontlightPanelModel.h"
 
 struct WifiResult {
   bool connected = false;
@@ -16,64 +18,42 @@ struct WifiResult {
 
 struct KeyboardResult {
   std::string text;
-  bool passwordVisible = false;
 };
 
 struct MenuResult {
   int action = -1;
   uint8_t orientation = 0;
-  uint8_t pageTurnOption = 0;
+  bool settingsChanged = false;
+  ReaderDrawerState drawerState{};
+  ReaderSettingsChangeMask changeMask = ReaderSettingsChangeMask::None;
+  bool reopenDrawer = false;
+  int16_t drawerValue = -1;
+  uint32_t drawerPage = 0;
 };
 
 struct ChapterResult {
   int spineIndex = 0;
   std::string anchor;
+  uint8_t orientation = 0;
+  bool settingsChanged = false;
+  ReaderDrawerState drawerState{};
 };
 
 struct PercentResult {
-  int percent = 0;
+  // 0.0-100.0; keypad entry allows two decimal places.
+  float percent = 0.0f;
 };
 
 struct IntervalResult {
   uint32_t value = 0;
 };
 
+struct OptionSelectionResult {
+  uint8_t index = 0;
+};
+
 struct PageResult {
   uint32_t page = 0;
-};
-
-struct ReaderLookupHighlight {
-  int x, y, width, height;
-};
-
-struct ClippingResult {
-  enum class Action : uint8_t { Clip, Lookup, Bookmark, Translate };
-  Action action = Action::Clip;
-  std::string text;
-  std::string sentence;
-  bool sentenceFragment = false;
-  uint16_t startPageOffset = 0;
-  uint16_t endPageOffset = 0;
-  uint16_t startWordIndex = 0;
-  uint16_t endWordIndex = 0;
-  uint16_t wordCount = 0;
-  uint32_t startOffset = UINT32_MAX;
-  uint32_t endOffset = UINT32_MAX;
-  uint16_t lookupPageOffset = 0;
-  std::vector<ReaderLookupHighlight> lookupHighlights;
-};
-
-struct ProgressChangeResult {
-  int spineIndex = 0;
-  int page = 0;
-  int totalPages = 0;
-  std::string xpath;
-  float percentage = 0.0f;
-  bool hasSavedProgress = false;
-  // Exact visible-codepoint offset within spineIndex, when the source (a bookmark) has one.
-  // Preferred over xpath/percentage on resolution: it is immune to re-pagination.
-  bool hasVisibleTextOffset = false;
-  uint32_t visibleTextOffset = 0;
 };
 
 enum class NetworkMode;
@@ -86,13 +66,91 @@ struct FootnoteResult {
   std::string href;
 };
 
+struct BookmarkResult {
+  uint16_t spineIndex = 0;
+  float progress = 0.0f;
+  uint16_t paragraphIndex = UINT16_MAX;
+};
+
+struct FileBrowserActionResult {
+  int action = -1;
+};
+
 struct FilePathResult {
   std::string path;
 };
 
-using ResultVariant =
-    std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult, IntervalResult,
-                 PageResult, ClippingResult, ProgressChangeResult, NetworkModeResult, FootnoteResult, FilePathResult>;
+struct WordResult {
+  std::string word;
+};
+
+struct ProgressSyncResult {
+  bool success = false;
+  bool progressSucceeded = false;
+  bool statsUploaded = false;
+  bool clippingsUploaded = false;
+  bool statsFailed = false;
+  bool clippingsFailed = false;
+  bool skipped = false;  // Bulk sync: the user chose Skip book for this one.
+  // Background bulk sync only: a conflict kept (parked) for the end of the run.
+  bool deferred = false;
+  bool progressFailed = false;  // the progress step itself failed
+  std::string reason;           // why it failed, for the run's summary
+  std::string title;            // the book's title, when its metadata was loaded
+};
+
+struct ReadingStatsResult {
+  bool changed = false;
+};
+
+struct TtfRenderOptionsResult {
+  bool activeFamilyChanged = false;
+};
+
+struct ClippingResult {
+  std::string text;
+  uint16_t sectionPage = 0;
+  uint16_t endSectionPage = 0;
+  uint16_t sectionPageCount = 1;
+  uint16_t startPageWordIndex = 0;
+  uint16_t endPageWordIndex = 0;
+  uint16_t paragraphIndex = UINT16_MAX;
+  uint16_t tableSelection = UINT16_MAX;
+  uint16_t wordCount = 0;
+  bool memoryError = false;
+  uint32_t sourceStart = UINT32_MAX;
+  uint32_t sourceEnd = UINT32_MAX;
+};
+
+// A dictionary lookup retains the selected page-word range and exact byte
+// boundaries within its outer words. The reader resolves it through its
+// canonical ClipWordStore before creating a clipping.
+struct DictionaryClippingRequest {
+  // Page offsets are relative to the reader page that opened dictionary lookup.
+  // A touch drag may continue from that page onto the next one.
+  uint8_t firstPageOffset = 0;
+  uint16_t firstPageWordOrdinal = 0;
+  uint8_t lastPageOffset = 0;
+  uint16_t lastPageWordOrdinal = 0;
+  uint16_t firstWordByteOffset = 0;
+  uint16_t lastWordByteEndOffset = 0;
+};
+
+struct ClippingJumpResult {
+  uint16_t spineIndex = 0;
+  uint16_t page = 0;
+  uint16_t pageCount = 1;
+  uint16_t paragraphIndex = UINT16_MAX;
+  uint16_t clippingIndex = UINT16_MAX;
+  uint8_t orientation = 0;
+  bool settingsChanged = false;
+};
+
+using ResultVariant = std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult,
+                                   IntervalResult, OptionSelectionResult, PageResult, NetworkModeResult, FootnoteResult,
+                                   BookmarkResult, FileBrowserActionResult, FilePathResult, WordResult,
+                                   ReadingStatsResult, ProgressSyncResult, ClippingResult, TtfRenderOptionsResult,
+                                   DictionaryClippingRequest, ClippingJumpResult, FrontlightPanelResult>;
 
 struct ActivityResult {
   bool isCancelled = false;

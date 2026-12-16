@@ -1,7 +1,9 @@
 #pragma once
 #include <ArduinoJson.h>
+#include <HttpHeader.h>
 #include <PersistableStore.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -17,11 +19,11 @@ enum class KOReaderSyncBehavior : uint8_t {
   SMART = 1,           // Auto-resolve simple cases using furthest progress.
 };
 
-// Protocol family/capability profile selected for the configured sync server.
-enum class KOReaderServerType : uint8_t {
-  CROSSPOINT = 0,  // CrossPoint protocol extensions, including rich position.
-  KOSYNC = 1,      // Strict standard KOSync payloads.
-  OTHER = 2,       // Compatible custom servers that accept CrossPoint-style extensions.
+// Whether the configured server accepts the CrossPoint stats and clippings API.
+enum class SyncServerSupport : uint8_t {
+  UNKNOWN = 0,      // Not probed yet for the current server URL.
+  SUPPORTED = 1,    // CrossPoint Sync (or compatible) extensions are available.
+  UNSUPPORTED = 2,  // KOSync-only server: progress sync only.
 };
 
 /**
@@ -31,16 +33,23 @@ enum class KOReaderServerType : uint8_t {
  * but prevents casual reading and ties credentials to the specific device).
  */
 
+enum class KOReaderServerType : uint8_t { CROSSPOINT = 0, KOSYNC = 1, OTHER = 2 };
+
 class KOReaderCredentialStore : public PersistableStore<KOReaderCredentialStore> {
  private:
+  KOReaderServerType serverType = KOReaderServerType::CROSSPOINT;
+  std::array<HttpHeader, 2> customHeaders;
   std::string username;
   std::string password;
   std::string serverUrl;                                            // Custom sync server URL (empty = default)
   DocumentMatchMethod matchMethod = DocumentMatchMethod::FILENAME;  // Default to filename for compatibility
-  bool sendMetadata = true;                                         // Send document metadata with progress sync
-  bool syncClippings = false;                                       // Opt-in crosspoint-sync extension
+  // Off by default: syncing stats and clippings is always an explicit opt-in.
+  bool syncStats = false;
+  bool syncClippings = false;
+  SyncServerSupport serverSupport = SyncServerSupport::UNKNOWN;
+  std::string serverSupportUrl;  // Base URL serverSupport was learned for.
+  bool sendMetadata = true;      // Send document metadata with progress sync
   KOReaderSyncBehavior syncBehavior = KOReaderSyncBehavior::SMART;
-  KOReaderServerType serverType = KOReaderServerType::CROSSPOINT;
 
   // Private constructor for singleton
   KOReaderCredentialStore() = default;
@@ -49,17 +58,20 @@ class KOReaderCredentialStore : public PersistableStore<KOReaderCredentialStore>
   friend class PersistableStore<KOReaderCredentialStore>;
 
  public:
-  static KOReaderCredentialStore& getInstance() {
-    return PersistableStore<KOReaderCredentialStore>::getLoadedInstance();
-  }
   static const char* getFilePath() { return "/.crosspoint/koreader.json"; }
   void toJson(JsonDocument& doc) const;
   bool fromJson(JsonVariantConst doc);
 
   // Credential management
   void setCredentials(const std::string& user, const std::string& pass);
-  const std::string& getUsername() const { return username; }
-  const std::string& getPassword() const { return password; }
+  const std::string& getUsername() const {
+    ensureLoaded();
+    return username;
+  }
+  const std::string& getPassword() const {
+    ensureLoaded();
+    return password;
+  }
 
   // Get MD5 hash of password for API authentication
   std::string getMd5Password() const;
@@ -67,36 +79,65 @@ class KOReaderCredentialStore : public PersistableStore<KOReaderCredentialStore>
   // Check if credentials are set
   bool hasCredentials() const;
 
-  // Clear credentials
-  void clearCredentials();
-
   // Server URL management
   void setServerUrl(const std::string& url);
-  const std::string& getServerUrl() const { return serverUrl; }
+  const std::string& getServerUrl() const {
+    ensureLoaded();
+    return serverUrl;
+  }
 
   // Get base URL for API calls (with http:// normalization if no protocol, falls back to default)
   std::string getBaseUrl() const;
 
-  // Server protocol/capability profile.
+  // Whether API calls target the CrossPoint sync server that supports protocol extensions.
+  bool usesCrossPointSyncServer() const;
+
   void setServerType(KOReaderServerType type);
-  KOReaderServerType getServerType() const { return serverType; }
-  bool supportsRichProgress() const { return serverType != KOReaderServerType::KOSYNC; }
-  bool supportsExtendedMetadata() const { return serverType == KOReaderServerType::OTHER; }
+  KOReaderServerType getServerType() const {
+    ensureLoaded();
+    return serverType;
+  }
+  bool supportsRichProgress() const { return getServerType() != KOReaderServerType::KOSYNC; }
+  bool supportsExtendedMetadata() const { return getServerType() == KOReaderServerType::OTHER; }
+  bool setCustomHeader(size_t index, const std::string& name, const std::string& value);
+  const std::array<HttpHeader, 2>& getCustomHeaders() const {
+    ensureLoaded();
+    return customHeaders;
+  }
 
   // Document matching method
   void setMatchMethod(DocumentMatchMethod method);
-  DocumentMatchMethod getMatchMethod() const { return matchMethod; }
+  DocumentMatchMethod getMatchMethod() const {
+    ensureLoaded();
+    return matchMethod;
+  }
 
   // Send metadata setting
   void setSendMetadata(bool enabled);
-  bool getSendMetadata() const { return sendMetadata; }
+  bool getSendMetadata() const {
+    ensureLoaded();
+    return sendMetadata;
+  }
 
-  void setSyncClippings(bool enabled) { syncClippings = enabled; }
-  bool getSyncClippings() const { return syncClippings; }
+  // Effective "include in sync" values: the user's choice, except that an
+  // unsupported server always reads as off.
+  void setSyncStats(bool enabled);
+  bool getSyncStats() const;
+  void setSyncClippings(bool enabled);
+  bool getSyncClippings() const;
+
+  // Server capability for the current base URL. The default server is always
+  // CrossPoint Sync; other servers stay UNKNOWN until probed or an upload answers.
+  SyncServerSupport getServerSupport() const;
+  // Persists only when the value changes for the current server.
+  void setServerSupport(SyncServerSupport support);
 
   // Sync behavior
   void setSyncBehavior(KOReaderSyncBehavior behavior);
-  KOReaderSyncBehavior getSyncBehavior() const { return syncBehavior; }
+  KOReaderSyncBehavior getSyncBehavior() const {
+    ensureLoaded();
+    return syncBehavior;
+  }
 };
 
 // Helper macro to access credential store

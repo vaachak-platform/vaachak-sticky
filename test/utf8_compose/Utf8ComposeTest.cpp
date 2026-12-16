@@ -36,17 +36,15 @@ TEST_P(Utf8ComposeNfc, PassesThroughAsciiAndNfc) {
   EXPECT_EQ(compose("caf\xC3\xA9"), "caf\xC3\xA9");  // é already U+00E9
 }
 
+TEST(Utf8SafeTruncateBuffer, DropsAnIncompleteLeadingCodepoint) {
+  const std::string incomplete = "\xF0\x9F\x98";
+  EXPECT_EQ(utf8SafeTruncateBuffer(incomplete.data(), static_cast<int>(incomplete.size())), 0);
+}
+
 // Single combining mark composes onto its base letter.
 TEST_P(Utf8ComposeNfc, ComposesSingleMark) {
   EXPECT_EQ(compose("e" + kCombAcute), "\xC3\xA9");  // e + ́  -> é  (U+00E9)
   EXPECT_EQ(compose("a" + kCombGrave), "\xC3\xA0");  // a + ̀  -> à  (U+00E0)
-}
-
-TEST_P(Utf8ComposeNfc, ComposesArabicAndPersianLetters) {
-  EXPECT_EQ(compose(u8"ا\u0653ب"), u8"آب");
-  EXPECT_EQ(compose(u8"ا\u0654 و\u0654 ا\u0655 ي\u0654"), u8"أ ؤ إ ئ");
-  EXPECT_EQ(compose(u8"ە\u0654 ہ\u0654 ے\u0654"), u8"ۀ ۂ ۓ");
-  EXPECT_EQ(compose(u8"كتاب سلام"), u8"كتاب سلام");
 }
 
 // Vietnamese letters carry two stacked marks; composition must accumulate them
@@ -84,58 +82,42 @@ const std::string kJamoN = "\xE1\x86\xAB";   // U+11AB JONGSEONG NIEUN (trailing
 const std::string kJamoNg = "\xE1\x86\xBC";  // U+11BC JONGSEONG IEUNG (trailing ㅇ)
 }  // namespace
 
-// A leading consonant + medial vowel composes to an LV syllable (U+AC00 block).
 TEST_P(Utf8ComposeNfc, ComposesHangulLv) {
   EXPECT_EQ(compose(kJamoH + kJamoA), "\xED\x95\x98");  // ㅎ(U+1112) + ㅏ(U+1161) -> 하 (U+D558)
 }
 
-// LV + trailing consonant extends to an LVT syllable.
 TEST_P(Utf8ComposeNfc, ComposesHangulLvt) {
-  // ㅎ(U+1112) + ㅏ(U+1161) + ㄴ(U+11AB) -> 한 (U+D55C)
-  EXPECT_EQ(compose(kJamoH + kJamoA + kJamoN), "\xED\x95\x9C");
+  EXPECT_EQ(compose(kJamoH + kJamoA + kJamoN), "\xED\x95\x9C");  // 한 (U+D55C)
 }
 
-// Consecutive LVT syllables compose independently within a word.
 TEST_P(Utf8ComposeNfc, ComposesHangulWord) {
-  // 한 + 강 in NFD -> 한강 (U+D55C U+AC15)
   const std::string nfd = kJamoH + kJamoA + kJamoN + kJamoG + kJamoA + kJamoNg;
-  EXPECT_EQ(compose(nfd), "\xED\x95\x9C\xEA\xB0\x95");
+  EXPECT_EQ(compose(nfd), "\xED\x95\x9C\xEA\xB0\x95");  // 한강
 }
 
-// A real NFD filename: "해커와 화가.epub" (Hackers & Painters) exactly as it
-// appears on a FAT SD card after a Finder copy from macOS -- decomposed
-// conjoining jamo. A run of LV syllables composes while the space and ASCII
-// extension are preserved. Bytes verified against Python unicodedata output.
 TEST_P(Utf8ComposeNfc, ComposesRealNfdFilename) {
   const std::string nfd =
-      "\xE1\x84\x92\xE1\x85\xA2\xE1\x84\x8F\xE1\x85\xA5\xE1\x84\x8B\xE1\x85\xAA"  // 해커와 (NFD)
+      "\xE1\x84\x92\xE1\x85\xA2\xE1\x84\x8F\xE1\x85\xA5\xE1\x84\x8B\xE1\x85\xAA"
       " "
-      "\xE1\x84\x92\xE1\x85\xAA\xE1\x84\x80\xE1\x85\xA1"  // 화가 (NFD)
+      "\xE1\x84\x92\xE1\x85\xAA\xE1\x84\x80\xE1\x85\xA1"
       ".epub";
   EXPECT_EQ(compose(nfd), "\xED\x95\xB4\xEC\xBB\xA4\xEC\x99\x80 \xED\x99\x94\xEA\xB0\x80.epub");
 }
 
-// Jamo that cannot start a syllable pass through unchanged: a lone leading
-// consonant, a lone medial/trailing, and a leading consonant not followed by a
-// medial vowel.
 TEST_P(Utf8ComposeNfc, LeavesUncomposableJamoIntact) {
   EXPECT_EQ(compose(kJamoH), kJamoH);
   EXPECT_EQ(compose(kJamoA + kJamoN), kJamoA + kJamoN);
   EXPECT_EQ(compose(kJamoH + "a"), kJamoH + "a");
 }
 
-// Precomposed (NFC) Hangul takes the fast path untouched: syllables encode
-// with lead bytes EA-ED, not the 0xE1 the scan looks for.
 TEST_P(Utf8ComposeNfc, PassesThroughPrecomposedHangul) {
   EXPECT_EQ(compose("\xED\x95\x9C\xEA\xB0\x95"), "\xED\x95\x9C\xEA\xB0\x95");  // 한강
 }
 
-// Other scripts sharing the 0xE1 lead byte (U+1000-1FFF) fall through the full
-// pass but come out byte-identical.
 TEST_P(Utf8ComposeNfc, LeavesOtherE1ScriptsIntact) {
-  const std::string georgian = "\xE1\x83\xA5\xE1\x83\x90";  // ქა (U+10E5 U+10D0)
+  const std::string georgian = "\xE1\x83\xA5\xE1\x83\x90";  // ქა
   EXPECT_EQ(compose(georgian), georgian);
-  const std::string cherokee = "\xE1\x8F\xA3";  // Ꮳ (U+13E3)
+  const std::string cherokee = "\xE1\x8F\xA3";  // Ꮳ
   EXPECT_EQ(compose(cherokee), cherokee);
 }
 
@@ -167,4 +149,43 @@ TEST(Utf8ComposeNfcInPlace, PreservesMalformedAndTruncatedBytes) {
       "\xE1\x84";
   utf8ComposeNfcInPlace(buffer);
   EXPECT_STREQ(buffer, "\xFF\xC3\xA9\xE1\x84");
+}
+
+TEST(Utf8CjkWordCharacter, AcceptsLettersAndRejectsStandalonePunctuation) {
+  EXPECT_TRUE(utf8IsCjkWordCharacter(0xAC00));   // 가 (Hangul syllable)
+  EXPECT_TRUE(utf8IsCjkWordCharacter(0x4E00));   // 一 (CJK ideograph)
+  EXPECT_TRUE(utf8IsCjkWordCharacter(0x3042));   // あ (Hiragana)
+  EXPECT_TRUE(utf8IsCjkWordCharacter(0xFF21));   // Ａ (fullwidth Latin uppercase)
+  EXPECT_FALSE(utf8IsCjkWordCharacter(0x3002));  // 。 (ideographic full stop)
+  EXPECT_FALSE(utf8IsCjkWordCharacter(0xFF0C));  // ， (fullwidth comma)
+}
+
+TEST(Utf8LookupWord, RecognizesNonLatinScripts) {
+  EXPECT_TRUE(utf8ContainsLookupCharacter("\xE4\xB8\xAD\xE6\x96\x87"));                          // Chinese
+  EXPECT_TRUE(utf8ContainsLookupCharacter("\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"));  // Russian
+  EXPECT_TRUE(utf8ContainsLookupCharacter("\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9"));
+  EXPECT_FALSE(utf8ContainsLookupCharacter("\xE2\x80\x9C\xE2\x80\x9D"));  // smart quotes
+  EXPECT_FALSE(utf8ContainsLookupCharacter("\xF0\x9F\x98\x80"));          // emoji
+}
+
+TEST(Utf8LookupWord, TrimsUnicodePunctuationWithoutDamagingWords) {
+  EXPECT_EQ(utf8CleanLookupWord("\xE2\x80\x9C"
+                                "caf\xC3\xA9"
+                                "\xE2\x80\x9D"),
+            "caf\xC3\xA9");
+  EXPECT_EQ(utf8CleanLookupWord("("
+                                "\xC3\xA9l\xC3\xA8ve"
+                                ")"),
+            "\xC3\xA9l\xC3\xA8ve");
+  EXPECT_EQ(utf8CleanLookupWord("\xC2\xA1hola!"), "hola");
+  EXPECT_EQ(utf8CleanLookupWord("\xE4\xB8\xAD\xE6\x96\x87\xE3\x80\x82"), "\xE4\xB8\xAD\xE6\x96\x87");
+  EXPECT_EQ(utf8CleanLookupWord("\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82!"),
+            "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82");
+  EXPECT_EQ(utf8CleanLookupWord("l'ete"), "l'ete");
+  EXPECT_EQ(utf8CleanLookupWord("mother-in-law"), "mother-in-law");
+  EXPECT_EQ(utf8CleanLookupWord("..."), "");
+}
+
+TEST(Utf8LookupWord, ComposesRetainedCombiningMarks) {
+  EXPECT_EQ(utf8CleanLookupWord("(cafe" + kCombAcute + ")"), "caf\xC3\xA9");
 }

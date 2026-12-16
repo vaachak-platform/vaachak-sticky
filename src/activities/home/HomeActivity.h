@@ -1,153 +1,167 @@
 #pragma once
-#include <Bitmap.h>
+#include <HalDisplay.h>
+#include <ScreenInsets.h>
 
-#include <atomic>
+#include <array>
 #include <functional>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
-#include "../../apps_local/home/HomeDashboardUi.h"
-#include "../../apps_local/home/HomeMenuInput.h"
-#include "../../apps_local/home/HomeMenuIntegration.h"
-#include "../../apps_local/library/PreparedCoverCache.h"
 #include "./FileBrowserActivity.h"
-#include "CrossPointSettings.h"
-#include "RecentBooksStore.h"
+#include "QuickActions.h"
 #include "activities/Activity.h"
-// Not a forward declaration: the std::vector<RecentBook> member below needs
-// the complete type wherever this header's implicit destructor instantiates,
-// and the host simulator build (libc++) instantiates it in every including TU.
-#include "RecentBooksStore.h"
+#include "activities/reader/BookReadingStats.h"
+#include "activities/reader/GlobalReadingStats.h"
 #include "components/CoverGridHomeUi.h"
 #include "components/OptionPopup.h"
 #include "util/ButtonNavigator.h"
 
+struct RecentBook;
 struct Rect;
 
 class HomeActivity final : public Activity {
-  OptionPopup optionPopup;
-  libraryui::PreparedCoverCache libraryWarmup;
-  HalFile libraryWarmFile;
-  Bitmap libraryWarmBitmap{libraryWarmFile};
-  std::atomic<bool> libraryWarmInterrupted{true};
-  std::atomic<unsigned> libraryWarmIndex{0};
-  unsigned long libraryWarmInputAt = 0;
-  size_t gridPreparationIndex = 0, shelfNativeIndex = 0;
-  uint32_t libraryWarmMediaRevision = 0;
-  bool prepareGridCover(RecentBook& book, int height);
-  bool nativeShelfPending() const {
-    return coverGridUi && SETTINGS.homeLayout == CrossPointSettings::HOME_LICORICE &&
-           shelfNativeIndex < recentBooks.size();
-  }
-  uint32_t libraryWarmRevision = 0, libraryWarmArtRevision = 0;
-  uint8_t libraryWarmOrientation = 0;
-  char libraryWarmPath[112]{};
-  freeink::ui::Rect libraryWarmArea{};
-  int libraryWarmFallbackHeight = 0;
-  void configureLibraryWarmup();
-  static bool continueLibraryWarmup(void* context);
+ public:
+  // Keep one rendered carousel frame in RAM. Additional frames remain available
+  // through the SD snapshot cache and are paged in on demand.
+  static constexpr int kCarouselFrameCount = 1;
+  // Must be >= LyraCarouselMetrics::values.homeRecentBooksCount (asserted in .cpp)
+  static constexpr int kMaxCachedBooks = 3;
+
+ private:
+#ifdef SIMULATOR
+  friend struct BookmarkListSmokeTest;
+  friend struct PluginCatalogSmokeTest;
+  friend struct ScreenCalibrationSmokeTest;
+#endif
+  ButtonNavigator buttonNavigator;
   std::unique_ptr<CoverGridHomeUi> coverGridUi;
-  ButtonNavigator buttonNavigator{140, 400};
-  homeui::MenuInput menuInput;
-  HomeDashboardUi dashboard;
+  bool gridHasContinueReading = false;
   int selectorIndex = 0;
-  int recentBookIndex = 0;
-  int recentBookCount = 0;
-  int shelfPage = 0, shelfPages = 1, shelfPageSize = 0;
-  int recentSourceIndices[RecentBooksStore::MAX_RECENT_BOOKS]{};
-  int displayBookCount() const {
-    return coverGridUi ? static_cast<int>(recentBooks.size()) : recentBooks.empty() ? 0 : 1;
-  }
-  enum class EntryPhase : uint8_t { Blocking, Shell, Preparing, Painting, Ready };
-  std::atomic<EntryPhase> entryPhase{EntryPhase::Blocking};
-  void initializeContent();
-  bool menuCursorVisible = false;
-  int paintedSelection() const {
-    return SETTINGS.homeLayout == CrossPointSettings::HOME_BOOX && !menuCursorVisible ? -1 : selectorIndex;
-  }
+  int lastCarouselBookIndex = 0;  // remembered position when leaving carousel row
+  int carouselCoverTouchDownIndex = -1;
+  bool carouselCoverTouchDownWasSelected = false;
+  // Touch menus use a momentary pressed state. Keep it separate from the
+  // keyboard selection so a returned Home screen cannot retain an icon tint.
+  int carouselMenuTouchDownIndex = -1;
   bool recentsLoading = false;
   bool recentsLoaded = false;
-  bool firstRenderDone = false;
-  bool dashboardDirty = true;
-  uint32_t lastHomePaint = 0;
-  bool hasOpdsServers = false;
+  // Silent restarts keep the panel's previous frame. The first Home paint may
+  // need a clean waveform so X4 panels do not diff against a WiFi screen.
+  HalDisplay::RefreshMode initialRefreshMode = HalDisplay::FAST_REFRESH;
+  bool hasReadingStats = false;
+  bool hasBookmarks = false;
+  bool hasClippings = false;
   bool hasPlugins = false;
-  // The optional services row opens installed Plugins, otherwise configured OPDS.
-  bool hasLibrarySlot() const { return hasPlugins || hasOpdsServers; }
-  bool hasContinueReading = false;
-  bool coverBufferStored = false;          // Track if cover buffer is stored
-  std::unique_ptr<uint8_t[]> coverBuffer;  // HomeActivity's own buffer for cover image
-  size_t coverBufferSize = 0;              // Bytes allocated to coverBuffer
-  // Cover art is reused on full redraws; focus updates repaint only menu rows.
+  bool minimalMenuOpen = false;
+  bool minimalSuppressInitialFrontRelease = false;
+  bool homeBookSwapLongPressHandled = false;
+  bool quickActionsLongPowerHandled = false;
+  int minimalMenuIndex = 0;
+  int minimalHomeNavIndex = -1;
+  bool coverRendered = false;      // Track if cover has been rendered once
+  bool coverBufferStored = false;  // Track if cover buffer is stored
+  // Cached cover pixels already include Dark Mode's image-polarity correction.
+  // They must be redrawn rather than reused when the output polarity changes.
+  bool coverBufferInverted = false;
+  // Home can be entered while Back is still held (e.g. leaving Settings with
+  // Back): ignore that stale release until a fresh press is seen here.
+  bool backPressSeen = false;
+  OptionPopup quickActionsPopup;
+  uint8_t* coverBuffer = nullptr;  // HomeActivity's own buffer for cover image
+  size_t coverBufferSize = 0;      // Bytes allocated to coverBuffer
+  // Logical rect last passed to drawRecentBookCover. The cover snapshot only
+  // needs to cover this region, not the entire framebuffer, so we cache the
+  // tile instead of all 48 KB. Set in render() before the call.
   int coverRectX = 0;
   int coverRectY = 0;
   int coverRectW = 0;
   int coverRectH = 0;
+  float currentBookProgressPercent = -1.0f;
+  std::string currentBookChapterTitle;
+  BookReadingStats currentBookStats;
+  GlobalReadingStats globalStats;
+  GlobalReadingStats allDevicesGlobalStats;
+  bool showAllDevicesStats = false;
+
+  // Per-book stats and progress cached at onEnter() to avoid SD reads during navigation.
+  std::array<BookReadingStats, kMaxCachedBooks> cachedBookStats{};
+  std::array<float, kMaxCachedBooks> cachedBookProgress{};
+  bool bookStatsCached = false;
+
+  uint8_t* carouselFrames[kCarouselFrameCount] = {};
+  bool carouselFramesReady = false;
+  bool carouselFramesInverted = false;
+  bool carouselWarmupPending = false;
+  ScreenInsets insetsBeforeFrontlightPanel;
+  uint8_t themeBeforeFrontlightPanel = 0;
+  uint8_t scaleBeforeFrontlightPanel = 0;
+  uint32_t filenameFontBeforeFrontlightPanel = 0;
+  uint8_t statusSizeBeforeFrontlightPanel = 0;
+
   std::vector<RecentBook> recentBooks;
   const HomeMenuItem initialMenuItem;
-  const bool cleanInitialRefresh;
+  std::string initialBookPath;
 
-  // Convert HomeMenuItem to menu index (used in onEnter)
-  static int menuItemToIndex(HomeMenuItem item, bool hasOpdsUrl) {
-    if (SETTINGS.homeLayout == CrossPointSettings::HOME_BOOX) {
-      for (int n = 0; n < homeui::kPiccoActions; ++n)
-        if (indexToMenuItem(n, hasOpdsUrl) == item) return n;
-      return 0;
-    }
-    const int index = homemenu::indexOf(homemenu::config(), homemenu::idFor(item), hasOpdsUrl);
-    return index < 0 ? 0 : index;
-  }
-
-  // Convert menu index to HomeMenuItem (used in loop)
-  static HomeMenuItem indexToMenuItem(int idx, bool hasOpdsUrl) {
-    if (SETTINGS.homeLayout == CrossPointSettings::HOME_BOOX) {
-      static constexpr HomeMenuItem actions[] = {
-          HomeMenuItem::FILE_BROWSER, HomeMenuItem::LIBRARY, HomeMenuItem::FILE_TRANSFER, HomeMenuItem::READING_STATS,
-          HomeMenuItem::APPS,         HomeMenuItem::GAMES,   HomeMenuItem::READ_LATER, HomeMenuItem::SETTINGS_MENU};
-      return idx >= 0 && idx < homeui::kPiccoActions ? actions[idx] : HomeMenuItem::NONE;
-    }
-    return homemenu::item(homemenu::at(homemenu::config(), idx, hasOpdsUrl));
-  }
   void onSelectBook(const std::string& path);
-  void showBookOptions(const RecentBook& book);
-  void promptDeleteBook(const std::string& path, const std::string& title);
   void onFileBrowserOpen();
+  void onMinimalBrowseOpen();
+  void onContinueReading();
   void onLibraryOpen();
   void onSettingsOpen();
   void onFileTransferOpen();
-  void onOpdsBrowserOpen();
   void onPluginsOpen();
+  void onReadingStatsOpen();
+  void onSavedItemsOpen();
 
   int getMenuItemCount() const;
   bool storeCoverBuffer();    // Store frame buffer for cover image
   bool restoreCoverBuffer();  // Restore frame buffer from stored cover
   void freeCoverBuffer();     // Free the stored cover buffer
+  void invalidateCoverCache();
+  void invalidatePolarityMismatchedCaches();
+  void preRenderCarouselFrames();
+  void freeCarouselFrames();
+  bool allocateCarouselFrameSlots(int targetFrameCount);
+  bool saveCarouselFrameToDisk(uint64_t cacheKeyHash, int bookCount, int bookIdx, int slotIdx);
+  bool loadCarouselFrameFromDisk(uint64_t cacheKeyHash, int bookCount, int bookIdx, int slotIdx);
+  int chooseCarouselEvictionSlot(int centerIdx, int bookCount,
+                                 std::optional<int> protectedBookIdx = std::nullopt) const;
+  void renderCarouselFrameToCurrentBuffer(int bookIdx);
+  void renderCarouselFrame(int bookIdx, int slotIdx);
+  int getHighlightedBookIndex() const;
+  int getVisibleRecentBookCount() const;
+  bool canSwapHomeBook() const;
+  void showNextRecentBookOnHome();
+  void updateHighlightedBookContext(bool allowChapterTitleRead = true);
   void loadRecentBooks(int maxBooks);
-  bool loadRecentCovers(int coverHeight);
-  void fillCoverGridFromLibrary();
-  void loadShelfPage();
-  void resolveGridCoverPaths();
-  void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
-  void reloadHomeBooks();
+  // Returns true when Home needs a repaint for new artwork or to clear progress.
+  bool loadCoverGridThumbnails();
+  void activateCoverGridSelection();
+  void loadAllBookStats();
+  void loadRecentCovers(int coverHeight);
 
  public:
   explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                        HomeMenuItem initialMenuItemValue = HomeMenuItem::NONE, bool cleanInitialRefresh = false)
+                        HomeMenuItem initialMenuItemValue = HomeMenuItem::NONE,
+                        HalDisplay::RefreshMode initialRefreshModeValue = HalDisplay::FAST_REFRESH,
+                        std::string initialBookPathValue = {})
       : Activity("Home", renderer, mappedInput),
-        dashboard(renderer),
+        initialRefreshMode(initialRefreshModeValue),
         initialMenuItem(initialMenuItemValue),
-        cleanInitialRefresh(cleanInitialRefresh) {
-    setInterfaceFontSection(menufont::Section::Home);
-  }
+        initialBookPath(std::move(initialBookPathValue)) {}
   void onEnter() override;
   void onExit() override;
   void loop() override;
-  std::optional<uint32_t> nextLoopWakeDelayMs(uint32_t) const override {
-    return entryPhase != EntryPhase::Ready || recentsLoading || libraryWarmIndex.load() < 9 || nativeShelfPending()
-               ? 20
-               : 1000;
-  }
-  void runIdleWork() override;
   void render(RenderLock&&) override;
   bool isHomeActivity() const override { return true; }
-  bool drawsOwnStationeryFrame() const override { return true; }
+  bool allowPowerAsConfirmInReaderMode() const override { return quickActionsPopup.isActive(); }
+  bool blocksGlobalInput() const override { return quickActionsPopup.isActive(); }
+  bool handleShortcutAction(CrossPointSettings::SHORT_PWRBTN action) override;
+  std::string getCurrentBookPath() const override;
+  std::string getCurrentBookTitle() const override;
+  std::unique_ptr<Activity> createFrontlightReadingStatsActivity() override;
+  void onFrontlightPanelOpened() override;
+  void onFrontlightPanelClosed() override;
 };

@@ -4,27 +4,22 @@
 #include <Logging.h>
 
 #include <algorithm>
-#include <optional>
 
-#include "../apps_local/home/CoverBitmapPainter.h"
-#include "../apps_local/home/CoverFit.h"
-#include "../apps_local/home/CoverScanline.h"
-#include "../apps_local/home/CoverSceneCache.h"
 #include "UITheme.h"
 
 namespace fui = freeink::ui;
 
-void HomeCoverCache::begin(bool /*flat*/) {
+void HomeCoverCache::begin() {
   // Cover regions do not overlap. Each may widen by one physical byte per row.
-  if (coverCache) {
-    invalidate();
-    return;
-  }
   coverCacheCapacity = renderer.getRegionByteSize(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight()) +
                        MAX_COVERS * std::max(renderer.getScreenWidth(), renderer.getScreenHeight());
-  coverCache = HalMemory::allocatePsram(coverCacheCapacity);
+  coverCache = makePsramByteBufferNoThrow(coverCacheCapacity);
   if (!coverCache) {
+#if defined(SIMULATOR)
+    LOG_DBG("HOME", "PSRAM cover cache unavailable in simulator; rendering uncached");
+#else
     LOG_ERR("HOME", "PSRAM cover cache unavailable (%u bytes); rendering uncached", unsigned(coverCacheCapacity));
+#endif
     coverCacheCapacity = 0;
   }
 }
@@ -40,61 +35,41 @@ void HomeCoverCache::invalidate(size_t index) {
 
 void HomeCoverCache::prepare() {
   const int orientation = static_cast<int>(renderer.getOrientation());
-  if (coverCacheOrientation != orientation) {
+  if (coverCacheOrientation != orientation || coverCacheInverted != bool(SETTINGS.screenInverted)) {
     invalidate();
     coverCacheOrientation = orientation;
+    coverCacheInverted = SETTINGS.screenInverted;
   }
 }
 
-bool HomeCoverCache::paintFlatBitmap(fui::Rect rect, bool fillSlot) {
-  return homecover::paintBitmap(renderer, coverBitmap, rect, fillSlot);
-}
-
-bool HomeCoverCache::paint(fui::Rect rect, size_t index, const std::string& path, bool flat, bool fillSlot) {
+bool HomeCoverCache::paint(fui::Rect rect, size_t index, const std::string& path) {
   if (index >= cachedCovers.size()) return false;
   auto& cached = cachedCovers[index];
-  uint8_t* const cacheData = coverCache.get();
-  if (coverCache && cached.valid && cached.flat == flat && cached.fillSlot == fillSlot && cached.rect.x == rect.x &&
-      cached.rect.y == rect.y && cached.rect.width == rect.width && cached.rect.height == rect.height &&
-      renderer.copyBufferToRegion(rect.x, rect.y, rect.width, rect.height, cacheData + cached.offset, cached.bytes)) {
+  if (coverCache && cached.valid && cached.rect.x == rect.x && cached.rect.y == rect.y &&
+      cached.rect.width == rect.width && cached.rect.height == rect.height &&
+      renderer.copyBufferToRegion(rect.x, rect.y, rect.width, rect.height, &coverCache[cached.offset], cached.bytes)) {
     return true;
   }
   cached.valid = false;
   bool drawn = false;
-  const auto before = libraryui::PreparedCoverCache::sourceStamp();
   if (!path.empty() && Storage.openFileForRead("HOME", path, coverFile)) {
-    if (flat && fillSlot)
-      drawn = nativeCover.load(coverFile, renderer, rect, libraryui::PreparedCoverCache::key(renderer, rect), true,
-                               path.c_str(), &before);
-    if (!drawn && coverBitmap.parseHeaders() == BmpReaderError::Ok && coverBitmap.getWidth() > 0 &&
-        coverBitmap.getHeight() > 0) {
-      constexpr int ART_SHIFT = 3;
-      if (flat)
-        drawn = paintFlatBitmap(rect, fillSlot);
-      else
-        drawn = GUI.drawCoverThumbFill(renderer, coverBitmap, Rect{rect.x, rect.y, rect.width, rect.height}, ART_SHIFT);
+    if (coverBitmap.parseHeaders() == BmpReaderError::Ok && coverBitmap.rewindToData() == BmpReaderError::Ok &&
+        coverBitmap.getWidth() > 0 && coverBitmap.getHeight() > 0) {
+      const int width = coverBitmap.getWidth();
+      const int height = coverBitmap.getHeight();
+      const float cropX = width > rect.width ? 1.0f - static_cast<float>(rect.width) / width : 0.0f;
+      const float cropY = height > rect.height ? 1.0f - static_cast<float>(rect.height) / height : 0.0f;
+      const int x = rect.x + std::max(0, (rect.width - width) / 2);
+      const int y = rect.y + std::max(0, (rect.height - height) / 2);
+      drawn = renderer.drawBitmap(coverBitmap, x, y, rect.width, rect.height, cropX, cropY);
     }
-    if (drawn) {
-      renderer.drawRect(rect.x, rect.y, rect.width, rect.height);
-      if (!flat) {
-        constexpr int ART_SHIFT = 3;
-        const int artLeft = std::max<int>(rect.x, rect.x + (rect.width - coverBitmap.getWidth()) / 2 + ART_SHIFT);
-        renderer.fillRect(artLeft, rect.y, 3, rect.height);
-        renderer.fillRectDither(artLeft + 3, rect.y, 2, rect.height, Color::LightGray);
-      }
-    }
-    homecover::recordSource(path.c_str(), coverFile, drawn);
     coverFile.close();
-  } else
-    homecover::recordSource(path.c_str(), coverFile, false);
-  if (!drawn) {
-    if (flat)
-      renderer.fillRect(rect.x, rect.y, rect.width, rect.height, false);
-    else
-      GUI.drawCoverPlaceholder(renderer, Rect{rect.x, rect.y, rect.width, rect.height});
-    renderer.drawRect(rect.x, rect.y, rect.width, rect.height);
   }
-  cached.image = drawn;
+  if (!drawn) {
+    renderer.fillRect(rect.x, rect.y, rect.width, rect.height, false);
+    renderer.fillRect(rect.x, rect.y + rect.height / 3, rect.width, rect.height - rect.height / 3, true);
+    renderer.drawRect(rect.x, rect.y, rect.width, rect.height, true);
+  }
   if (coverCache) {
     const size_t needed = renderer.getRegionByteSize(rect.x, rect.y, rect.width, rect.height);
     if (needed > cached.bytes && needed <= coverCacheCapacity - coverCacheUsed) {
@@ -104,10 +79,8 @@ bool HomeCoverCache::paint(fui::Rect rect, size_t index, const std::string& path
     }
     if (needed > 0 && needed <= cached.bytes) {
       cached.rect = rect;
-      cached.flat = flat;
-      cached.fillSlot = fillSlot;
-      cached.valid =
-          renderer.copyRegionToBuffer(rect.x, rect.y, rect.width, rect.height, cacheData + cached.offset, cached.bytes);
+      cached.valid = renderer.copyRegionToBuffer(rect.x, rect.y, rect.width, rect.height, &coverCache[cached.offset],
+                                                 cached.bytes);
     }
   }
   return true;  // The cover slot is painted, including fallback art.

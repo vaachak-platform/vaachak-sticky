@@ -1,45 +1,41 @@
 #pragma once
-
-#include <memory>
 #include <string>
+#include <vector>
 
 #include "activities/Activity.h"
-#include "components/UiAppHost.h"
+#include "components/TouchActionButtons.h"
+#include "util/ButtonNavigator.h"
 
-// Content for the shared details page (fui::publicationPage layout).
 struct DetailsSpec {
-  std::string header;       // header band title
-  std::string title;        // bold hero title
-  std::string author;       // hero line under the title
-  std::string source;       // hero line under the author (e.g. repository)
-  std::string metadata;     // short facts (version, status, ...)
-  std::string description;  // plain text, or HTML when descriptionHtml
+  std::string header, title, author, source, metadata, description, actionLabel;
   bool descriptionHtml = false;
-  std::string actionLabel;  // primary button; confirming finishes with a non-cancelled result
 };
 
-// Title, metadata and the start of the description, with the primary action
-// and More (full paged description through the existing dictionary viewer).
-class DetailsActivity final : public Activity, private UiAppHost {
+// Only the current page is wrapped; long descriptions do not retain every line.
+class DetailsActivity final : public Activity {
  public:
-  DetailsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, DetailsSpec spec);
-
+  DetailsActivity(GfxRenderer& renderer, MappedInputManager& input, DetailsSpec spec);
   void onEnter() override;
   void loop() override;
   void render(RenderLock&&) override;
-
+#ifdef SIMULATOR
+  size_t simulatorPage() const { return page; }
+  const std::string& simulatorFirstLine() const { return lines.front(); }
+  size_t simulatorPageEnd() const { return nextOffset; }
+  const std::string& simulatorText() const { return text; }
+#endif
  private:
-  static void detailsScreen(UiScreen& screen, void* user);
-  static void onPrimaryEvent(const freeink::ui::ActionEvent& event, void* user);
-  static void onMoreEvent(const freeink::ui::ActionEvent& event, void* user);
-  void buildScreen(UiScreen& screen);
-  void confirm();
-  void cancel();
-  void openMore();
-
   DetailsSpec spec;
-  // Kept off the render task stack: a CJK title's SD-font glyph load runs on
-  // top of publicationPage(). buildScreen() refills it.
-  freeink::ui::PublicationPageProps pageProps{};
-  std::string summary;
+  std::string text;
+  std::vector<std::string> lines;
+  std::vector<size_t> starts;
+  size_t page = 0, nextOffset = 0;
+  int width = 0, height = 0, lineHeight = 0;
+  Rect header, body;
+  TouchActionButtons::Layout actions;
+  GfxRenderer::Orientation orientation = GfxRenderer::Orientation::Portrait;
+  ButtonNavigator navigator;
+  void layout();
+  void turn(int direction);
+  void confirm();
 };

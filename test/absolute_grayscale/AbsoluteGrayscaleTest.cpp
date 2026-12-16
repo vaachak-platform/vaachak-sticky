@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "lib/Epub/Epub/converters/DitherUtils.h"
 #include "lib/GfxRenderer/BitmapHelpers.h"
 
 namespace {
@@ -27,6 +28,11 @@ TEST(AbsoluteGrayscale, DitherersReportScratchAllocationFailure) {
   FloydSteinbergDitherer failedFloyd(8);
   rowAllocationToFail = -1;
   EXPECT_FALSE(failedFloyd.isValid());
+
+  EXPECT_FALSE(AtkinsonDitherer(0).isValid());
+  EXPECT_FALSE(Atkinson1BitDitherer(-1).isValid());
+  EXPECT_FALSE(FloydSteinbergDitherer(0).isValid());
+
   AtkinsonDitherer atkinson(8);
   Atkinson1BitDitherer oneBit(8);
   FloydSteinbergDitherer floyd(8);
@@ -66,8 +72,8 @@ TEST(AbsoluteGrayscale, OverlayStillLeavesBlackAndWhiteToTheBase) {
 
 TEST(AbsoluteGrayscale, ImageQuantizersRetainFourEvenLevels) {
   for (uint8_t level = 0; level < 4; ++level) {
-    AtkinsonDitherer atkinson(1, true);
-    FloydSteinbergDitherer floyd(1, true);
+    AtkinsonDitherer atkinson(1, ImageToneProfile::Even);
+    FloydSteinbergDitherer floyd(1, ImageToneProfile::Even);
     EXPECT_EQ(atkinson.processPixel(level * 85, 0), level);
     EXPECT_EQ(floyd.processPixel(level * 85, 0), level);
   }
@@ -75,22 +81,23 @@ TEST(AbsoluteGrayscale, ImageQuantizersRetainFourEvenLevels) {
   EXPECT_EQ(overlay.processPixel(85, 0), 2);
 }
 
-TEST(AbsoluteGrayscale, TransparentPassesRetainBackgroundWithoutClearingBetweenPlanes) {
-  // Alternating B/W background, with four opaque pixels and four transparent ones.
-  uint8_t frame = 0xaa;
-  uint8_t planes[2] = {};
-  for (unsigned plane = 0; plane < 2; ++plane) {
-    for (unsigned x = 0; x < 4; ++x) {
-      const auto pixel = grayPlanePixel(x, plane == 1, true);
-      if (pixel.black)
-        frame &= ~(0x80 >> x);
-      else
-        frame |= 0x80 >> x;
-    }
-    planes[plane] = frame;
+TEST(AbsoluteGrayscale, PiccoImageMatchesAbsoluteCoverAcrossTheRamp) {
+  AtkinsonDitherer picco(256, ImageToneProfile::PiccoCover), reference(256, ImageToneProfile::Even);
+  for (int y = 0; y < 8; ++y) {
+    for (int x = 0; x < 256; ++x) ASSERT_EQ(picco.processPixel(x, x), reference.processPixel(x, x));
+    picco.nextRow();
+    reference.nextRow();
   }
-  EXPECT_EQ(planes[0], 0x5a);
-  EXPECT_EQ(planes[1], 0x3a);
-  EXPECT_EQ(planes[0] & 0x0f, 0x0a);
-  EXPECT_EQ(planes[1] & 0x0f, 0x0a);
+  EXPECT_STREQ(coverToneSuffix(ImageToneProfile::PiccoCover), "_picco_image");
+}
+
+TEST(AbsoluteGrayscale, NonDitheredPngQuantizationUsesFourEvenLevels) {
+  EXPECT_EQ(quantizeGrayTo4Level(0), 0);
+  EXPECT_EQ(quantizeGrayTo4Level(63), 0);
+  EXPECT_EQ(quantizeGrayTo4Level(64), 1);
+  EXPECT_EQ(quantizeGrayTo4Level(127), 1);
+  EXPECT_EQ(quantizeGrayTo4Level(128), 2);
+  EXPECT_EQ(quantizeGrayTo4Level(191), 2);
+  EXPECT_EQ(quantizeGrayTo4Level(192), 3);
+  EXPECT_EQ(quantizeGrayTo4Level(255), 3);
 }

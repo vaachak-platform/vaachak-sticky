@@ -14,21 +14,22 @@
 //
 // Screens that are not a single list (sliders, tab layouts, state machines)
 // should NOT derive from this — they use UiAppHost directly.
-class UiListActivity : public Activity, protected UiAppHost {
+class UiListActivity : public Activity, protected UiAppHost<24, 6> {
  public:
   void onEnter() override;
   void loop() override;
-  bool drawsOwnStationeryFrame() const override;
+  void requestUpdate(bool immediate = false) override;
   void render(RenderLock&&) override;
-  bool allowsRemoteControl() const override { return true; }
 
  protected:
+  using Host = UiAppHost<24, 6>;
+  using UiScreen = Host::Screen;
+  bool routeTouch(const MappedInputManager& input);
   // Base-owned row action; subclass-registered actions start at ACTION_USER.
   static constexpr freeink::ui::ActionId ACTION_ROW = 1;
   static constexpr freeink::ui::ActionId ACTION_USER = 2;
 
-  UiListActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
-                 bool wantsTouchLongPress = false, bool pixelChrome = false);
+  UiListActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput);
 
   // --- subclass contract -----------------------------------------------------
   // Current number of list rows (re-read every loop pass; may change).
@@ -40,8 +41,7 @@ class UiListActivity : public Activity, protected UiAppHost {
   // leave this screen should call app.clearTapFlash() so a lingering flash
   // can't gray an unrelated element on the next render.
   virtual void activateIndex(int index) = 0;
-  // Touch long-press on a row; only fires when the subclass opted in via the
-  // wantsTouchLongPress constructor flag (rows must also carry InputLongPress).
+  // Touch long-press on a row whose input flags include InputLongPress.
   virtual void onRowLongPress(int index) {}
   // The selection/viewport state the loop, sync, and row dispatch operate on.
   // Default is the single `nav` member; UiTabListActivity redirects it to the
@@ -61,8 +61,7 @@ class UiListActivity : public Activity, protected UiAppHost {
   virtual bool handleButtons();
   virtual void onBackButton() { finish(); }
   // Header band, drawn before the app renders. Default paints GUI.drawHeader
-  // with headerTitle(); pixelChrome opts into the pixel menu's header/row
-  // geometry. Override either for custom chrome.
+  // with headerTitle(); override either for custom chrome.
   virtual const char* headerTitle() const { return nullptr; }
   virtual void drawChrome();
   // Button hints, drawn after the app renders. Default: Back/Select/Up/Down.
@@ -74,10 +73,7 @@ class UiListActivity : public Activity, protected UiAppHost {
   // right before screen.list(props).
   // SDK resolves fonts, content padding and touch minimum before measuring.
   // selectionOffset reserves leading ring entries such as the tab bar.
-  void useCompactSettingsRows();
-  bool compactSettingsRows = false;
-  void syncListViewport(UiScreen& screen, freeink::ui::ListProps& props, int selectionOffset = 0,
-                        bool reserveTrailing = false);
+  void syncListViewport(UiScreen& screen, freeink::ui::ListProps& props, int selectionOffset = 0);
   // Move the selection to index and pull the viewport to it.
   void moveSelectionTo(int index);
 
@@ -86,8 +82,6 @@ class UiListActivity : public Activity, protected UiAppHost {
   // activeNav() in shared code; `nav` is the single-list default storage.
   freeink::ui::ListNav nav;
   ButtonNavigator buttonNavigator;
-  // Input modality, independent of whether the device also has a touchscreen.
-  std::atomic<bool> buttonFocus{false};
 
  private:
   static void screenTrampoline(UiScreen& screen, void* user);
@@ -95,7 +89,4 @@ class UiListActivity : public Activity, protected UiAppHost {
   // Named apart from UiAppHost::routeTouch so the host overload stays visible
   // (not name-hidden) to subclasses with extra touch surfaces.
   bool routeListTouch();
-
-  const bool wantsTouchLongPress;
-  const bool pixelChrome;
 };

@@ -2,22 +2,40 @@
 
 #include <GfxRenderer.h>
 #include <I18n.h>
-#include <Memory.h>
 #include <WiFi.h>
 
-#include <algorithm>
-
-#include "CrossPointSettings.h"
-#include "DevMode.h"
+#include "AppVersion.h"
 #include "MappedInputManager.h"
+#include "SdCardFontSystem.h"
 #include "SilentRestart.h"
 #include "activities/network/WifiSelectionActivity.h"
-#include "apps_local/ui/FitText.h"
-#include "apps_local/ui/PixelMenuTheme.h"
+#include "components/CompactHeader.h"
+#include "components/TouchActionButtons.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
-#include "network/DeviceReport.h"
 #include "network/OtaUpdater.h"
+
+namespace {
+bool hasActiveWifiConnection() { return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0); }
+
+StrId failureMessageFor(const OtaUpdater::OtaUpdaterError error) {
+  if (error == OtaUpdater::HASH_MISMATCH_ERROR) return StrId::STR_UPDATE_HASH_MISMATCH;
+  if (error == OtaUpdater::WRONG_DEVICE_ERROR) return StrId::STR_FIRMWARE_WRONG_DEVICE;
+  if (error == OtaUpdater::SD_CARD_FULL_ERROR) return StrId::STR_SD_CARD_FULL;
+  return StrId::STR_UPDATE_FAILED;
+}
+
+TouchActionButtons::Layout getOtaActionLayout(const GfxRenderer& renderer) {
+  constexpr int sideMargin = 24;
+  constexpr int bottomMargin = 12;
+  constexpr int totalHeight = TouchActionButtons::kDefaultHeight * 2 + TouchActionButtons::kDefaultGap;
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  return TouchActionButtons::vertical(Rect{safe.x + sideMargin, safe.y + safe.height - bottomMargin - totalHeight,
+                                           std::max(1, safe.width - sideMargin * 2), totalHeight},
+                                      2);
+}
+}  // namespace
 
 void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
   if (!success) {
@@ -26,40 +44,38 @@ void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
     return;
   }
 
-  LOG_DBG("OTA", "WiFi connected, checking for update");
-
   {
     RenderLock lock(*this);
     state = CHECKING_FOR_UPDATE;
   }
-  requestUpdateAndWait();
-
-  const auto res = updater.checkForUpdate(SETTINGS.betaUpdates != 0);
-  // NO_UPDATE here means the release carries no firmware asset for this board
-  // (expected until per-board assets are published) — not a failure.
-  if (res == OtaUpdater::NO_UPDATE) {
-    LOG_DBG("OTA", "No firmware asset for this board in latest release");
-    {
-      RenderLock lock(*this);
-      state = NO_UPDATE;
-    }
-    return;
-  }
-  if (res != OtaUpdater::OK) {
-    LOG_DBG("OTA", "Update check failed: %d", res);
+  if (requestUpdateAndWait() != RequestUpdateResult::Rendered) {
+    LOG_ERR("OTA", "Checking update screen could not be rendered synchronously; aborting update check");
     {
       RenderLock lock(*this);
       state = FAILED;
     }
+    requestUpdate(true);
+    return;
+  }
+
+  const auto res = updater.checkForUpdate();
+  if (res != OtaUpdater::OK) {
+    LOG_DBG("OTA", "Update check failed: %d", res);
+    {
+      RenderLock lock(*this);
+      failureMessage = failureMessageFor(res);
+      state = FAILED;
+    }
+    requestUpdate(true);
     return;
   }
 
   if (!updater.isUpdateNewer()) {
-    LOG_DBG("OTA", "No new update available");
     {
       RenderLock lock(*this);
       state = NO_UPDATE;
     }
+    requestUpdate(true);
     return;
   }
 
@@ -67,39 +83,23 @@ void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
     RenderLock lock(*this);
     state = WAITING_CONFIRMATION;
   }
-  const char* options[] = {tr(STR_CANCEL), tr(STR_UPDATE)};
-  // Default the selection to Update so the hardware Confirm button installs,
-  // matching the pre-popup layout (Back = cancel, Confirm = update).
-  confirmPopup.show(tr(STR_NEW_UPDATE), options, 2, 1, [this](const int idx) {
-    if (idx == 1) {
-      runUpdateInstall();
-    } else {
-      finish();
-    }
-  });
-  requestUpdate();
+  requestUpdate(true);
 }
 
 void OtaUpdateActivity::onEnter() {
   Activity::onEnter();
+  sdFontSystem.releaseLoadedFont(renderer);
+
+  if (hasActiveWifiConnection()) {
+    onWifiSelectionComplete(true);
+    return;
+  }
 
   // Turn on WiFi immediately
-  LOG_DBG("OTA", "Turning on WiFi...");
   WiFi.mode(WIFI_STA);
 
   // Launch WiFi selection subactivity
-  LOG_DBG("OTA", "Launching WifiSelectionActivity...");
-  auto wifi = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput);
-  if (!wifi) {
-    LOG_ERR("OTA", "OOM: WiFi selection");
-    {
-      RenderLock lock(*this);
-      state = FAILED;
-    }
-    requestUpdate();
-    return;
-  }
-  startActivityForResult(std::move(wifi),
+  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
 }
 
@@ -110,10 +110,7 @@ void OtaUpdateActivity::onExit() {
   // (loop() above) so the new firmware boots normally. Back-out paths land
   // here with wifi still active; silent-restart to free the LWIP/mbedTLS
   // fragmentation, same as the other wifi activities.
-  // Not ours to put down if Developer Mode brought it up: this branch reboots
-  // the device, and doing that every time the updater exits while dev mode
-  // is on is indistinguishable from a crash.
-  if (WiFi.getMode() != WIFI_MODE_NULL && !devmode::holdsRadio()) {
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
     silentRestart();
@@ -122,18 +119,28 @@ void OtaUpdateActivity::onExit() {
 
 void OtaUpdateActivity::render(RenderLock&&) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  const auto pageWidth = renderer.getScreenWidth();
-  const auto pageHeight = renderer.getScreenHeight();
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const int pageWidth = safe.width;
+  const int pageHeight = safe.height;
 
   renderer.clearScreen();
 
-  pixelui::drawHeader(renderer, tr(STR_UPDATE), I18N.getLanguage() != Language::EN);
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+  const bool canGoBack = state == WAITING_CONFIRMATION || state == FAILED || state == NO_UPDATE;
+  if (mappedInput.hasTouchHardware()) {
+    if (canGoBack) {
+      TouchHeaderBackButton::draw(renderer, header, tr(STR_UPDATE), false);
+    } else {
+      CompactHeader::drawTitle(renderer, tr(STR_UPDATE));
+    }
+  } else {
+    GUI.drawHeader(renderer, header, tr(STR_UPDATE));
+  }
   const auto height = renderer.getLineHeight(UI_10_FONT_ID);
-  const auto top = (pageHeight - height) / 2;
+  const auto top = safe.y + (pageHeight - height) / 2;
 
   float updaterProgress = 0;
   if (state == UPDATE_IN_PROGRESS) {
-    LOG_DBG("OTA", "Update progress: %d / %d", updater.getProcessedSize(), updater.getTotalSize());
     updaterProgress = static_cast<float>(updater.getProcessedSize()) / static_cast<float>(updater.getTotalSize());
     // Only update every 2% at the most
     if (static_cast<int>(updaterProgress * 50) == lastUpdaterPercentage / 2) {
@@ -143,79 +150,74 @@ void OtaUpdateActivity::render(RenderLock&&) {
   }
 
   if (state == CHECKING_FOR_UPDATE) {
-    renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_CHECKING_UPDATE));
+    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_CHECKING_UPDATE));
   } else if (state == WAITING_CONFIRMATION) {
-    // Version info sits in the upper part of the screen so the centered
-    // Cancel/Update popup doesn't cover it (same layout as ConfirmationActivity).
-    const int infoTop =
-        std::max(pageHeight / 6, pixelui::geometry(toybox::makeTarget(renderer).deviceContext()).body.y + 8);
-    if (pageWidth > pageHeight) {
-      auto target = toybox::makeTarget(renderer);
-      pixelui::bindFonts(target, renderer);
-      target.setFont(4, UI_10_FONT_ID);
-      const auto body = pixelui::geometry(target.deviceContext()).body;
-      const int width = (body.width - 24) / 2;
-      fittext::draw(target, freeink::ui::makeRect(body.x, infoTop, width, height),
-                    (std::string(tr(STR_CURRENT_VERSION)) + CROSSPOINT_VERSION).c_str(), 4, 1);
-      fittext::draw(target, freeink::ui::makeRect(body.x + width + 24, infoTop, width, height),
-                    (std::string(tr(STR_NEW_VERSION)) + updater.getLatestVersion()).c_str(), 4, 1);
-    } else {
-      renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, infoTop,
-                        (std::string(tr(STR_CURRENT_VERSION)) + CROSSPOINT_VERSION).c_str());
-      renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, infoTop + height + metrics.verticalSpacing,
-                        (std::string(tr(STR_NEW_VERSION)) + updater.getLatestVersion()).c_str());
+    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_NEW_UPDATE), true, EpdFontFamily::BOLD);
+    renderer.drawText(UI_10_FONT_ID, safe.x + metrics.contentSidePadding, top + height + metrics.verticalSpacing,
+                      (std::string(tr(STR_CURRENT_VERSION)) + AppVersion::version()).c_str());
+    renderer.drawText(UI_10_FONT_ID, safe.x + metrics.contentSidePadding,
+                      top + height * 2 + metrics.verticalSpacing * 2,
+                      (std::string(tr(STR_NEW_VERSION)) + updater.getLatestVersion()).c_str());
+
+    if (mappedInput.hasTouch()) {
+      const auto actions = getOtaActionLayout(renderer);
+      const char* labels[] = {tr(STR_UPDATE), tr(STR_CANCEL)};
+      TouchActionButtons::draw(renderer, actions, labels, 0, -1, UI_10_FONT_ID);
     }
 
-    if (confirmPopup.processRender(renderer, mappedInput)) return;
+    const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_UPDATE), "", "");
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else if (state == UPDATE_IN_PROGRESS) {
-    renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPDATING));
+    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_UPDATING));
 
     int y = top + height + metrics.verticalSpacing;
-    GUI.drawProgressBar(
-        renderer,
-        Rect{metrics.contentSidePadding, y, pageWidth - metrics.contentSidePadding * 2, metrics.progressBarHeight},
-        static_cast<int>(updaterProgress * 100), 100);
+    GUI.drawProgressBar(renderer,
+                        Rect{safe.x + metrics.contentSidePadding, y, pageWidth - metrics.contentSidePadding * 2,
+                             metrics.progressBarHeight},
+                        static_cast<int>(updaterProgress * 100), 100);
 
     y += metrics.progressBarHeight + metrics.verticalSpacing;
-    // Percent label is drawn by BaseTheme::drawProgressBar; this slot is left intentionally empty
-    // so the bytes line below stays at the same Y it was at when the activity drew its own percent.
+    // BaseTheme::drawProgressBar draws the percentage. This line shows the
+    // monotonic combined staging-and-flashing work instead.
     y += height + metrics.verticalSpacing;
-    renderer.drawCenteredText(
-        UI_10_FONT_ID, y,
+    UITheme::drawCenteredText(
+        renderer, safe, UI_10_FONT_ID, y,
         (std::to_string(updater.getProcessedSize()) + " / " + std::to_string(updater.getTotalSize())).c_str());
   } else if (state == NO_UPDATE) {
-    renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_NO_UPDATE), true, EpdFontFamily::BOLD);
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
+    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_NO_UPDATE), true, EpdFontFamily::BOLD);
+    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else if (state == FAILED) {
-    renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPDATE_FAILED), true, EpdFontFamily::BOLD);
-    if (failedDetail != nullptr) {
-      renderer.drawCenteredText(UI_10_FONT_ID, top + height + metrics.verticalSpacing, failedDetail);
-    }
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
+    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, I18n::getInstance().get(failureMessage), true,
+                              EpdFontFamily::BOLD);
+    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else if (state == FINISHED) {
-    renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPDATE_COMPLETE), true, EpdFontFamily::BOLD);
+    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_UPDATE_COMPLETE), true, EpdFontFamily::BOLD);
     const int hintY = top + height + metrics.verticalSpacing;
-    const Rect hintBounds{metrics.contentSidePadding, hintY, pageWidth - metrics.contentSidePadding * 2,
-                          pageHeight - hintY};
-    UITheme::drawCenteredWrappedText(renderer, hintBounds, UI_10_FONT_ID, tr(STR_POWER_ON_HINT), 3, true,
-                                     EpdFontFamily::REGULAR, UITheme::TextVerticalAlignment::TOP);
+    const Rect hintBounds{safe.x + metrics.contentSidePadding, hintY, pageWidth - metrics.contentSidePadding * 2,
+                          safe.y + pageHeight - hintY};
+    UITheme::drawCenteredWrappedText(renderer, hintBounds, UI_10_FONT_ID, hintY, tr(STR_POWER_ON_HINT), 3);
   }
 
-  renderer.displayBuffer();
+  renderer.displayBuffer(screenTransitionRefresh.modeFor(static_cast<uint8_t>(state)));
 }
 
 void OtaUpdateActivity::runUpdateInstall() {
-  LOG_DBG("OTA", "New update available, starting download...");
   {
     RenderLock lock(*this);
+    failureMessage = StrId::STR_UPDATE_FAILED;
     state = UPDATE_IN_PROGRESS;
   }
-  requestUpdateAndWait();
-  // Recorded before the install: success reboots the device, so the next
-  // device report infers it from the version that comes up.
-  devreport::noteOtaAttempt("ota");
+  if (requestUpdateAndWait() != RequestUpdateResult::Rendered) {
+    LOG_ERR("OTA", "Update progress screen could not be rendered synchronously; aborting OTA install");
+    {
+      RenderLock lock(*this);
+      state = FAILED;
+    }
+    requestUpdate(true);
+    return;
+  }
   const auto res = updater.installUpdate(
       [](void* ctx) {
         // immediate=true notifies the render task directly. The default deferred path only
@@ -227,12 +229,9 @@ void OtaUpdateActivity::runUpdateInstall() {
 
   if (res != OtaUpdater::OK) {
     LOG_DBG("OTA", "Update failed: %d", res);
-    devreport::noteOtaFailed(devreport::otaErrorName(res));
     {
       RenderLock lock(*this);
-      failedDetail = res == OtaUpdater::WRONG_DEVICE_ERROR ? tr(STR_FIRMWARE_WRONG_DEVICE)
-                     : res == OtaUpdater::TOO_LARGE_ERROR  ? tr(STR_FIRMWARE_TOO_LARGE)
-                                                           : nullptr;
+      failureMessage = failureMessageFor(res);
       state = FAILED;
     }
     requestUpdate();
@@ -243,9 +242,13 @@ void OtaUpdateActivity::runUpdateInstall() {
     RenderLock lock(*this);
     state = FINISHED;
   }
-  requestUpdateAndWait();
-  // Hold the completion screen briefly so the user sees it, then restart.
-  delay(3000);
+  const auto renderResult = requestUpdateAndWait();
+  if (renderResult == RequestUpdateResult::Rendered) {
+    // Hold the completion screen briefly so the user sees it, then restart.
+    delay(3000);
+  } else {
+    LOG_ERR("OTA", "Completion screen could not be rendered synchronously; restarting without sync confirmation");
+  }
   {
     RenderLock lock(*this);
     state = SHUTTING_DOWN;
@@ -253,10 +256,37 @@ void OtaUpdateActivity::runUpdateInstall() {
 }
 
 void OtaUpdateActivity::loop() {
-  if (state == WAITING_CONFIRMATION) {
-    if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
-    // Popup dismissed without a selection (Back button or tap outside): cancel.
+  if ((state == WAITING_CONFIRMATION || state == FAILED || state == NO_UPDATE) &&
+      TouchHeaderBackButton::wasTapped(mappedInput, renderer)) {
     finish();
+    return;
+  }
+
+  if (state == WAITING_CONFIRMATION) {
+    int x = 0;
+    int y = 0;
+    if (mappedInput.wasScreenTapped(x, y)) {
+      const auto actions = getOtaActionLayout(renderer);
+      const int action = TouchActionButtons::indexAt(actions, x, y);
+      if (action == 0) {
+        runUpdateInstall();
+        return;
+      }
+      if (action == 1) {
+        finish();
+        return;
+      }
+    }
+
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      runUpdateInstall();
+      return;
+    }
+
+    if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+      finish();
+    }
+
     return;
   }
 

@@ -42,9 +42,8 @@ class PatchAnimatedGifTest(unittest.TestCase):
         self.assertEqual(first, {p.name: p.read_bytes() for p in (active / "src").iterdir()})
         self.assertEqual((sibling / "src" / "AnimatedGIF.h").read_text(), PATCH.OLD_SNIPPET)
         self.assertEqual((sibling / "src" / "gif.inl").read_text(), PATCH.PALETTE_OLD + PATCH.COPY_OLD)
-        decoded = first["gif.inl"].decode().replace("\r\n", "\n")
-        self.assertIn(PATCH.PALETTE_NEW, decoded)
-        self.assertIn(PATCH.COPY_NEW, decoded)
+        self.assertIn(PATCH.PALETTE_NEW, first["gif.inl"].decode())
+        self.assertIn(PATCH.COPY_NEW, first["gif.inl"].decode())
 
     def test_unknown_decoder_source_fails_without_rewriting_it(self):
         source = self.library() / "src" / "gif.inl"
@@ -52,12 +51,6 @@ class PatchAnimatedGifTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             PATCH._patch_decoder(source)
         self.assertEqual(source.read_text(), "unknown upstream implementation")
-
-    def test_previously_patched_header_accepts_scoped_width(self):
-        header = self.library() / "src" / "AnimatedGIF.h"
-        header.write_text(PATCH.GUARDED_SNIPPET)
-        self.assertTrue(PATCH._patch_header(header))
-        self.assertEqual(header.read_text(), PATCH.NEW_SNIPPET)
 
     def test_missing_active_dependency_cannot_be_satisfied_by_sibling(self):
         self.library("sibling")

@@ -5,7 +5,6 @@
 #include <GifCommon.h>
 #include <GifImageLayout.h>
 #include <HalDisplay.h>
-#include <HalMemory.h>
 #include <Logging.h>
 #include <Memory.h>
 
@@ -86,7 +85,7 @@ struct GifBmpContext {
   uint32_t lastYieldMs{0};
 };
 
-static HalFile* s_gifFile = nullptr;
+static FsFile* s_gifFile = nullptr;
 
 void* bmpGifOpen(const char* /*filename*/, int32_t* size) {
   if (!s_gifFile || !*s_gifFile) return nullptr;
@@ -252,13 +251,13 @@ constexpr size_t MIN_FREE_HEAP = GIF_DECODER_APPROX_SIZE + 32 * 1024;
 
 }  // namespace
 
-bool GifToBmpConverter::gifFileToBmpStreamInternal(HalFile& gifFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                                   bool oneBit, bool crop, bool originalThresholds) {
+bool GifToBmpConverter::gifFileToBmpStreamInternal(FsFile& gifFile, Print& bmpOut, int targetWidth, int targetHeight,
+                                                   bool oneBit, bool crop, ImageToneProfile toneProfile,
+                                                   bool adaptiveContain) {
   LOG_DBG("GIF", "Converting GIF to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
-  if (HalMemory::getDefaultHeap().freeBytes < MIN_FREE_HEAP) {
-    LOG_ERR("GIF", "Not enough heap for GIF decoder (%u free, need %u)", HalMemory::getDefaultHeap().freeBytes,
-            MIN_FREE_HEAP);
+  if (ESP.getFreeHeap() < MIN_FREE_HEAP) {
+    LOG_ERR("GIF", "Not enough heap for GIF decoder (%u free, need %u)", ESP.getFreeHeap(), MIN_FREE_HEAP);
     return false;
   }
 
@@ -277,7 +276,6 @@ bool GifToBmpConverter::gifFileToBmpStreamInternal(HalFile& gifFile, Print& bmpO
     return false;
   }
 
-  // The LZW dictionary (~32 KiB) is too large for the task stack.
   auto gif = makeUniqueNoThrow<AnimatedGIF>();
   if (!gif) {
     LOG_ERR("GIF", "OOM: AnimatedGIF decoder");
@@ -295,6 +293,12 @@ bool GifToBmpConverter::gifFileToBmpStreamInternal(HalFile& gifFile, Print& bmpO
   ctx.srcHeight = info.canvasHeight;
   ctx.oneBit = oneBit;
 
+  if (crop && adaptiveContain) {
+    const int64_t sourceAspect = static_cast<int64_t>(ctx.srcWidth) * targetHeight;
+    const int64_t targetAspect = static_cast<int64_t>(targetWidth) * ctx.srcHeight;
+    const int64_t difference = sourceAspect > targetAspect ? sourceAspect - targetAspect : targetAspect - sourceAspect;
+    crop = difference * 100 <= targetAspect * 18;
+  }
   if (!GifCommon::calculateLayout(ctx.srcWidth, ctx.srcHeight, targetWidth, targetHeight, crop, ctx.layout)) {
     LOG_ERR("GIF", "Invalid GIF output dimensions: %dx%d", targetWidth, targetHeight);
     return false;
@@ -347,7 +351,7 @@ bool GifToBmpConverter::gifFileToBmpStreamInternal(HalFile& gifFile, Print& bmpO
       return false;
     }
   } else {
-    ctx.atkinsonDitherer = makeUniqueNoThrow<AtkinsonDitherer>(ctx.dstWidth, originalThresholds);
+    ctx.atkinsonDitherer = makeUniqueNoThrow<AtkinsonDitherer>(ctx.dstWidth, toneProfile);
     if (!ctx.atkinsonDitherer || !ctx.atkinsonDitherer->isValid()) {
       LOG_ERR("GIF", "OOM: AtkinsonDitherer");
       return false;
@@ -387,13 +391,14 @@ bool GifToBmpConverter::gifFileToBmpStreamInternal(HalFile& gifFile, Print& bmpO
   return true;
 }
 
-bool GifToBmpConverter::gifFileToBmpStream(HalFile& gifFile, Print& bmpOut, bool crop, bool originalThresholds) {
+bool GifToBmpConverter::gifFileToBmpStream(FsFile& gifFile, Print& bmpOut, bool crop, ImageToneProfile toneProfile) {
   const int targetWidth = display.getDisplayHeight();
   const int targetHeight = display.getDisplayWidth();
-  return gifFileToBmpStreamInternal(gifFile, bmpOut, targetWidth, targetHeight, false, crop, originalThresholds);
+  return gifFileToBmpStreamInternal(gifFile, bmpOut, targetWidth, targetHeight, false, crop, toneProfile);
 }
 
-bool GifToBmpConverter::gifFileTo1BitBmpStreamWithSize(HalFile& gifFile, Print& bmpOut, int targetMaxWidth,
-                                                       int targetMaxHeight) {
-  return gifFileToBmpStreamInternal(gifFile, bmpOut, targetMaxWidth, targetMaxHeight, true, false);
+bool GifToBmpConverter::gifFileTo1BitBmpStreamWithSize(FsFile& gifFile, Print& bmpOut, int targetMaxWidth,
+                                                       int targetMaxHeight, bool adaptiveContain) {
+  return gifFileToBmpStreamInternal(gifFile, bmpOut, targetMaxWidth, targetMaxHeight, true, true,
+                                    ImageToneProfile::Legacy, adaptiveContain);
 }

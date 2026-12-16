@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <string>
-#include <utility>
 
 #include "LibraryText.h"
 
@@ -75,9 +74,9 @@ TEST(LibraryFold, ApostrophesSurviveInNamesAndElisions) {
 TEST(LibraryFold, TypographicDashesAndQuotesFoldLikeTheirAsciiForms) {
   // An em dash used to stay inside the fold word while an ASCII hyphen broke
   // it, so the same title written both ways sorted and searched differently.
-  EXPECT_EQ(library::fold("a\u2014b"), library::fold("a-b"));
-  EXPECT_EQ(library::fold("a\u2013b"), library::fold("a-b"));
-  EXPECT_EQ(library::fold("\u201Cquoted\u201D"), library::fold("\"quoted\""));
+  EXPECT_EQ(library::fold("a—b"), library::fold("a-b"));
+  EXPECT_EQ(library::fold("a–b"), library::fold("a-b"));
+  EXPECT_EQ(library::fold("“quoted”"), library::fold("\"quoted\""));
 }
 
 TEST(LibraryFold, PunctuationSeparatesAndSpaceRunsCollapse) {
@@ -90,38 +89,39 @@ TEST(LibraryFold, PunctuationSeparatesAndSpaceRunsCollapse) {
 }
 
 TEST(LibraryFold, PreservesHebrewLettersAndDropsNiqqud) {
-  EXPECT_EQ(fold("\u05E9\u05B8\u05C1\u05DC\u05D5\u05B9\u05DD"), "\u05E9\u05DC\u05D5\u05DD");
-  EXPECT_TRUE(library::matchesQuery(fold("\u05E9\u05DC\u05D5\u05DD \u05E2\u05D5\u05DC\u05DD"), fold("\u05E9\u05DC")));
-  EXPECT_FALSE(authorKey("\u05E2\u05DE\u05D5\u05E1 \u05E2\u05D5\u05D6").empty());
+  EXPECT_EQ(fold("שָׁלוֹם"), "שלום");
+  EXPECT_TRUE(library::matchesQuery(fold("שלום עולם"), fold("של")));
+  EXPECT_FALSE(authorKey("עמוס עוז").empty());
 }
 
 TEST(LibraryFold, GroupInitialUsesUnicodeLettersAndBucketsNumbers) {
   EXPECT_EQ(library::foldedGroupInitial(fold("Alpha")), static_cast<uint32_t>('a'));
-  EXPECT_EQ(library::foldedGroupInitial(fold("\u05E9\u05DC\u05D5\u05DD")), 0x05E9u);
-  EXPECT_EQ(library::foldedGroupInitial(fold("\u041A\u043D\u0438\u0433\u0430")), 0x041Au);
-  EXPECT_EQ(library::foldedGroupInitial(fold("\u4E66")), 0x4E66u);
+  EXPECT_EQ(library::foldedGroupInitial(fold("שלום")), 0x05E9u);
+  EXPECT_EQ(library::foldedGroupInitial(fold("Книга")), 0x041Au);
+  EXPECT_EQ(library::foldedGroupInitial(fold("书")), 0x4E66u);
   EXPECT_EQ(library::foldedGroupInitial(fold("2085")), 0u);
-  EXPECT_EQ(library::foldedGroupInitial(fold("\u0662\u0660\u0668\u0665")), 0u);
+  EXPECT_EQ(library::foldedGroupInitial(fold("٢٠٨٥")), 0u);
   EXPECT_EQ(library::foldedGroupInitial(fold("!!!")), 0u);
 }
 
-TEST(LibraryFold, LeadingWordsArePreservedForSortingAndSearch) {
-  for (const auto& [title, expected] : {
-           std::pair{"The Iliad", "the iliad"},
-           std::pair{"A Tale of Two Cities", "a tale of two cities"},
-           std::pair{"An Ideal Husband", "an ideal husband"},
-           std::pair{"I Am Number Four", "i am number four"},
-           std::pair{"I, Robot", "i robot"},
-           std::pair{"O Pioneers!", "o pioneers"},
-           std::pair{"Die Trying", "die trying"},
-           std::pair{"Les Misérables", "les miserables"},
-           std::pair{"L’Énéide", "l'eneide"},
-           std::pair{"The", "the"},
-       }) {
-    const std::string folded = fold(title);
-    EXPECT_EQ(folded, expected) << title;
-    EXPECT_EQ(library::foldedGroupInitial(folded), static_cast<uint32_t>(expected[0])) << title;
-  }
+TEST(LibraryFold, KeepsLeadingWordsInEveryLanguage) {
+  EXPECT_EQ(fold("The Iliad"), "the iliad");
+  EXPECT_EQ(fold("Les Mis\xC3\xA9rables"), "les miserables");
+  EXPECT_EQ(fold("L\xE2\x80\x99\xC3\x89n\xC3\xA9ide"), "l'eneide");
+  EXPECT_EQ(fold("Der Zauberberg"), "der zauberberg");
+  EXPECT_EQ(fold("El Aleph"), "el aleph");
+  EXPECT_EQ(fold("Il nome della rosa"), "il nome della rosa");
+  EXPECT_EQ(fold("Os Lusíadas"), "os lusiadas");
+  EXPECT_EQ(library::foldedGroupInitial(fold("The Iliad")), static_cast<uint32_t>('t'));
+  EXPECT_EQ(library::foldedGroupInitial(fold("Les Mis\xC3\xA9rables")), static_cast<uint32_t>('l'));
+}
+
+TEST(LibraryFold, SingleLetterOpeningWordsStayInTitleSortKeys) {
+  EXPECT_EQ(fold("I Am Number Four"), "i am number four");
+  EXPECT_EQ(fold("A Tale of Two Cities"), "a tale of two cities");
+  EXPECT_EQ(fold("O Brother, Where Art Thou?"), "o brother where art thou");
+  EXPECT_EQ(library::foldedGroupInitial(fold("I Am Number Four")), static_cast<uint32_t>('i'));
+  EXPECT_EQ(library::foldedGroupInitial(fold("A Tale of Two Cities")), static_cast<uint32_t>('a'));
 }
 
 TEST(LibraryAuthorKey, OrderAndPunctuationDoNotMatter) {
@@ -284,4 +284,18 @@ TEST(LibraryPath, RootDoesNotGainASecondSeparator) {
 
 TEST(LibraryPath, NestedFolderGetsOneSeparator) {
   EXPECT_EQ(library::joinLibraryPath("/Books", "book.epub"), "/Books/book.epub");
+}
+
+TEST(LibraryText, FoldIntoReusesStorageAndReplacesPreviousText) {
+  std::string output;
+  output.reserve(512);
+  const auto* storage = output.data();
+  library::foldInto("The Sundial — Shirley Jackson", output);
+  EXPECT_EQ(output, "the sundial shirley jackson");
+  EXPECT_EQ(output.data(), storage);
+  library::foldInto("L'Énéide", output);
+  EXPECT_EQ(output, "l'eneide");
+  EXPECT_EQ(output.data(), storage);
+  library::foldInto("", output);
+  EXPECT_TRUE(output.empty());
 }

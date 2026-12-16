@@ -1,11 +1,12 @@
 #pragma once
 
-#include <OpdsFeedParser.h>
 #include <Stream.h>
+
+#include "OpdsParser.h"
 
 class OpdsParserStream : public Stream {
  public:
-  explicit OpdsParserStream(OpdsFeedParser& parser);
+  explicit OpdsParserStream(OpdsParser& parser);
 
   // That functions are not implemented for that stream
   int available() override;
@@ -18,5 +19,5 @@ class OpdsParserStream : public Stream {
   ~OpdsParserStream() override;
 
  private:
-  OpdsFeedParser& parser;
+  OpdsParser& parser;
 };

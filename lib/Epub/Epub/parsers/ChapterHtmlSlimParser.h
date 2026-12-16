@@ -1,6 +1,8 @@
 #pragma once
-
+#include <Arena.h>
 #include <HalStorage.h>
+#include <UniqueCodepointSet.h>
+#include <ZipFile.h>
 #include <expat.h>
 
 #include <array>
@@ -9,47 +11,76 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#include "ChapterEventCache.h"
-#include "ChapterParser.h"
+#include "Epub/EpubRenderMode.h"
 #include "Epub/FootnoteEntry.h"
+#include "Epub/Page.h"
 #include "Epub/ParsedText.h"
+#include "Epub/ReaderRenderSpec.h"
+#include "Epub/WordSpacing.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/blocks/TextBlock.h"
 #include "Epub/css/CssParser.h"
 #include "Epub/css/CssStyle.h"
-#include "ParagraphInputCache.h"
+#include "Epub/tables/CompactTableLayout.h"
 
-class Page;
 class GfxRenderer;
 class Epub;
-
 #define MAX_WORD_SIZE 200
 
-class ChapterHtmlSlimParser final : public ChapterParser {
-  std::shared_ptr<Epub> epub;
+class ChapterHtmlSlimParser {
+ public:
+  enum class ParseStatus { More, Done, Error };
+
+ private:
+  static constexpr uint8_t MAX_SIMPLE_TABLE_COLUMNS = 8;
+  static constexpr uint16_t MAX_SIMPLE_TABLE_CELL_WORDS = 160;
+  static constexpr uint8_t TABLE_CELL_PADDING = 6;
+  static constexpr size_t MAX_INLINE_STYLE_DEPTH = 64;
+  static constexpr size_t MAX_PENDING_INLINE_IMAGES = 16;
+  static constexpr size_t MAX_BLOCK_STYLE_DEPTH = 16;
+
+  Epub* epub;
   const std::string& filepath;
   GfxRenderer& renderer;
-  std::function<void(std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t)> completePageFn;
+  std::function<void(std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t, uint32_t)> completePageFn;
   std::function<void()> popupFn;  // Popup callback
-  bool imagePopupFired = false;   // popupFn fired for the first image probe (single-shot)
   int depth = 0;
   int skipUntilDepth = INT_MAX;
+  int skipEndElementStateUntilDepth = INT_MAX;
   int boldUntilDepth = INT_MAX;
   int italicUntilDepth = INT_MAX;
+  int underlineUntilDepth = INT_MAX;
+  int strikethroughUntilDepth = INT_MAX;
+  int headingDepth = -1;
+  int headingGroupDepth = -1;
+  bool headingOpenerActive = false;
   // buffer for building up words from characters, will auto break if longer than this
   // leave one char at end for null pointer
   char partWordBuffer[MAX_WORD_SIZE + 1] = {};
   int partWordBufferIndex = 0;
+  uint32_t partWordVisibleOffset = 0;
+  uint32_t visibleTextOffset = 0;
+  uint32_t sourceTextOffset = 0;
+  uint32_t partWordSourceOffset = 0;
+  // Allocated only when hidden source text interrupts one pending visible word.
+  std::vector<ParsedText::SourceGap> partWordSourceGaps;
+  void recordPartWordSourceGap(uint32_t length);
+  uint32_t partWordReferenceOffset = 0;
+  int16_t partWordInlinePadding = 0;
+  int16_t pendingInlinePadding = 0;
+  uint32_t referenceTextOffset = 0;
+  bool referenceTextStarted = false;
+  bool referenceWhitespacePending = false;
+  bool trackReferenceCharacters = false;
+  int referenceExcludedUntilDepth = INT_MAX;
+  int sourceExcludedUntilDepth = INT_MAX;
+  uint16_t currentTextRunBytes = 0;
   bool nextWordContinues = false;  // true when next flushed word attaches to previous (inline element boundary)
-  WordWidthCacheLease wordWidths;
-  ParagraphInputCache paragraphInputs;
-  void processStart(const XML_Char* name, const XML_Char** atts);
-  void processEnd(const XML_Char* name);
-  void processText(const XML_Char* text, int length);
-  void processDefault(const XML_Char* text, int length);
   std::unique_ptr<ParsedText> currentTextBlock = nullptr;
+  bool emptyTextBlockAfterImage = false;  // Container insets must not leak into following text.
   // Ruby text state
   bool inRuby = false;
   int rubyStartWordIndex = -1;
@@ -57,239 +88,315 @@ class ChapterHtmlSlimParser final : public ChapterParser {
   std::string rubyTextBuffer;
   std::unique_ptr<Page> currentPage = nullptr;
   int16_t currentPageNextY = 0;
+  uint32_t currentPageVisibleOffset = 0;
+  uint32_t currentPageReferenceOffset = 0;
+  bool currentPageVisibleOffsetSet = false;
   int fontId;
+  uint16_t rootFontScale = 256;
+  std::array<int, MAX_BLOCK_STYLE_DEPTH> blockStyleDepths_{};
+  int currentTextFontId() const;
+  // Returns true only when a smaller body declaration was normalized.
+  bool applyBlockFontSize(const CssStyle& cssStyle, const char* tag, BlockStyle& style);
+  bool ruled = false;
   float lineCompression;
   bool extraParagraphSpacing;
-  uint8_t paragraphIndentSpaces = 2;
-  int8_t characterSpacing = 0;
-  uint8_t wordSpacingPercent = 100;
+  bool forceParagraphIndents;
   uint8_t paragraphAlignment;
   uint16_t viewportWidth;
   uint16_t viewportHeight;
   bool hyphenationEnabled;
   bool focusReadingEnabled;
-  bool forceBold = false;
-  const CssParser* cssParser;
+  bool guideReadingEnabled;
+  uint8_t wordSpacing;
+  int8_t characterSpacing;
+  CssParser* cssParser;
   bool embeddedStyle;
+  PublisherFonts publisherFonts = PublisherFonts::Off;
+  uint32_t effectiveFontFamily = 0;
+  uint32_t bodyFontFamily = 0;
+  bool detectBodyFont();
+  static bool scanBodyFont(XML_Parser parser, FsFile& file, const CssParser& css, uint32_t& family,
+                           bool preferParagraph);
   uint8_t imageRendering;
   std::string contentBase;
   std::string imageBasePath;
   int imageCounter = 0;
-  // Every internal link is also recorded as a footnote entry for the reader's
-  // popup; a document with links but no footnote popup (a Wikipedia article)
-  // turns this off and keeps only the link rectangles.
-  bool captureFootnotes = true;
+  struct PendingInlineImage {
+    uint16_t id;
+    std::unique_ptr<ImageBlock> block;
+  };
+  std::vector<PendingInlineImage> pendingInlineImages;
+  uint16_t nextInlineImageId = 1;
+  bool lowMemoryImageFallback = false;
+  bool lowMemoryAbort = false;
+  bool attemptedTextLayoutFontCacheRelease = false;
+  EpubRenderMode renderMode = EpubRenderMode::CrossInkDefault;
+  std::string previewAnchor;
+  uint16_t previewMaxPages = 0;
+  bool previewAnchorFound = false;
+  bool previewStopRequested = false;
+  // Element ordinals (1-based, counting every startElement) used to start a footnote preview at the
+  // block enclosing the anchor rather than at the anchor itself. 0 means "no block located".
+  uint32_t previewStartOrdinal = 0;
+  uint32_t previewElementOrdinal = 0;
+  bool malformedMarkupTruncated = false;
+  bool htmlEnded_ = false;
+  bool syntheticCharacterData = false;
+  XML_Parser activeParser = nullptr;
+  FsFile parseFile_;
+  size_t parseFileOffset_ = 0;
+  size_t parseFileSize_ = 0;
+  uint32_t parseStartTime_ = 0;
+
+  bool ensureInputFileOpen();
+  uint32_t consumeReferenceCodepoint(uint32_t codepoint);
+  void consumeReferenceCharacters(const XML_Char* text, int length);
+  void clearReferenceExclusionIfClosed();
 
   // Style tracking (replaces depth-based approach)
   struct StyleStackEntry {
     int depth = 0;
     bool hasBold = false, bold = false;
     bool hasItalic = false, italic = false;
-    bool hasTextDecoration = false;
-    CssTextDecoration textDecoration = CssTextDecoration::None;
+    bool hasUnderline = false, underline = false;
+    bool hasStrikethrough = false, strikethrough = false;
+    bool hasBackgroundBlack = false, backgroundBlack = false;
+    bool hasVisibility = false, visibilityHidden = false;
     bool hasDirection = false;
     CssTextDirection direction = CssTextDirection::Ltr;
     bool setsParagraphDirection = false;
-    bool hasTextAlign = false;
-    CssTextAlign textAlign = CssTextAlign::Left;
     bool hasSup = false, sup = false;
     bool hasSub = false, sub = false;
     bool hasSmallCaps = false, smallCaps = false;
     bool hasWhiteSpace = false, preserveWhitespace = false;
-    // Inline font size: a multiple of the parent size, or of the body size when rem.
-    bool hasFontScale = false, fontScaleRem = false;
-    float fontScale = 1.0f;
+    uint8_t fontSize = 0;
+    bool hasFontFamily = false;
+    uint32_t fontFamily = 0;
   };
-  std::vector<StyleStackEntry> inlineStyleStack;
-  std::vector<BlockStyle> blockStyleStack;  // accumulated block styles from open ancestor elements
+  // Arena-backed style stacks. Initialized in parseAndBuildPages(); pointers are
+  // null before and after each parse. StyleStackEntry and BlockStyle are trivially
+  // destructible, so clear() on the arena is sufficient cleanup.
+  Arena parseArena_;
+  StyleStackEntry* inlineStyleBuf_ = nullptr;
+  size_t inlineStyleCount_ = 0;
+  BlockStyle* blockStyleBuf_ = nullptr;
+  size_t blockStyleCount_ = 0;
   CssStyle currentCssStyle;
-  // Open elements by depth, for descendant/child CSS selectors. Deeper elements
-  // resolve without ancestors, so contextual rules simply don't match there.
-  static constexpr size_t MAX_CSS_ANCESTORS = 16;
-  std::array<CssAncestor, MAX_CSS_ANCESTORS> cssAncestors{};
   bool effectiveBold = false;
   bool effectiveItalic = false;
-  CssTextDecoration effectiveTextDecoration = CssTextDecoration::None;
+  bool effectiveUnderline = false;
+  bool effectiveStrikethrough = false;
+  bool effectiveBackgroundBlack = false;
+  bool effectiveHidden = false;
+  bool pendingBackgroundSpace = false;
   bool effectiveDirectionDefined = false;
   CssTextDirection effectiveDirection = CssTextDirection::Ltr;
-  bool effectiveTextAlignDefined = false;
-  CssTextAlign effectiveTextAlign = CssTextAlign::Left;
   bool effectiveSup = false;
   bool effectiveSub = false;
   bool effectiveSmallCaps = false;
   bool effectivePreserveWhitespace = false;
-  uint8_t dropCapLines = 0;
-  bool dropCapBold = false;
-  void armDropCap(const CssStyle& style);
-  bool hasTables_ = false;        // Raw markup is needed for shared column width planning.
-  bool pendingPageBreak = false;  // set when a page-break-after element closes
+  uint8_t effectiveInlineFontSize = 0;
+  void applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag);
 
-  // Open elements with a CSS border or background shade. Each emits a PageBorderBox around
-  // its content on every page it spans.
   struct BoxScope {
     int depth = 0;
-    int16_t left = 0;
-    int16_t right = 0;
-    int16_t padTop = 0;  // outer edge to content, border included
-    int16_t padBottom = 0;
-    CssBorderSide sides[4];  // top, right, bottom, left
-    bool shaded = false;
-    int16_t top = -1;  // content extent on the current page
-    int16_t bottom = -1;
-    bool continued = false;  // sliced onto an earlier page
+    int16_t left = 0, right = 0, padTop = 0, padBottom = 0;
+    CssBorderSide sides[4];
+    bool shaded = false, continued = false;
+    int16_t top = -1, bottom = -1;
   };
   static constexpr size_t MAX_BOX_SCOPES = 8;
+  // Bounded parser-owned state; no extra allocation per open container.
+  std::array<BoxScope, MAX_BOX_SCOPES> boxScopes{};
+  size_t boxScopeCount = 0;
+  void noteContent(int top, int bottom);
+  void openBoxScope(BlockStyle& style, const CssStyle& css);
+  void closeBoxScope();
+  void emitBoxSegment(const BoxScope& box, bool closing);
+  static constexpr size_t MAX_DROP_CAP_BYTES = 12;
+  struct DropCapState {
+    char text[MAX_DROP_CAP_BYTES + 1] = {};
+    uint8_t length = 0, codepoints = 0, lines = 0;
+    bool bold = false, firstLetterPending = false;
+    int spanDepth = -1;
+    uint32_t visibleOffset = 0, referenceOffset = 0, sourceOffset = 0;
+    uint32_t fontFamily = 0;
+  } dropCap;
+  static uint8_t dropCapLines(const CssStyle& style);
+  bool captureDropCapCodepoint(const char* bytes, int length);
+  void cancelDropCapToWord();
+  bool layoutText(bool includeLastLine);
 
-  // Page-break carry-over: a paragraph's orphan/widow lines and a heading kept with what
-  // follows move to the next page instead of being left behind.
-  static constexpr size_t MAX_CARRIED_LINES = 6;
-  const ParsedText* layoutParagraph = nullptr;
-  uint8_t paragraphLinesOnPage = 0;
-  uint8_t keepWithNextLines = 0;                       // trailing heading lines on this page
-  uint32_t recentLineOffsets[MAX_CARRIED_LINES] = {};  // visible offsets of this page's last lines, newest last
-  size_t recentLineAnchorBegin[MAX_CARRIED_LINES] = {};
-  size_t boundAnchorCount = 0;  // Anchors bind when their first content actually lands.
-  uint8_t recentLineCount = 0;
-  size_t linesToCarry(size_t& paragraphLines) const;
-  size_t keepWithNextCarry() const;
-  bool canCarry(size_t carry) const;
-  void breakPageCarryingLines(size_t carry, size_t paragraphLines, uint32_t visibleOffset);
-  std::vector<BoxScope> boxScopes;
-  static constexpr size_t MAX_GRID_TABLE_COLUMNS = 4;
-  // ponytail: buffer at most 160 tokens / 2 KB per row; larger rows use stacked flow.
-  static constexpr size_t MAX_GRID_TABLE_ROW_WORDS = 160;
-  static constexpr size_t MAX_GRID_TABLE_ROW_BYTES = 2048;
+  struct BufferedTableCell {
+    std::unique_ptr<ParsedText> text;
+    std::vector<std::pair<int, FootnoteEntry>> footnotes;
+    uint32_t visibleTextOffset = 0;
+    bool isHeader = false;
+    uint8_t colSpan = 1;
+  };
+
+  struct BufferedTableRow {
+    std::vector<BufferedTableCell> cells;
+    bool hasHeaderCell = false;
+    bool hasDataCell = false;
+    uint16_t effectiveColumnCount = 0;
+  };
+
+  struct BufferedTable {
+    BlockStyle blockStyle;
+    std::vector<BufferedTableRow> rows;
+    uint16_t maxCols = 0;
+    uint16_t totalCells = 0;
+    bool unsupported = false;
+    // When the whole-table reservation is unavailable, retain only the current
+    // source row plus the render-ready rows that fit on the active page.
+    bool streaming = false;
+    bool streamingFlattened = false;
+    bool streamingTopSpacingApplied = false;
+    uint8_t streamingColumnCount = 0;
+    uint8_t streamingFragmentColumnCount = 0;
+    uint16_t streamingFragmentHeight = 1;
+    uint32_t streamingFragmentVisibleOffset = 0;
+    std::vector<TableFragmentRow> streamingFragmentRows;
+    std::vector<FootnoteEntry> streamingFragmentFootnotes;
+  };
+
   int tableDepth = 0;
-  bool insideTableCell = false;
-  bool tableRowStacked = false;
-  bool tableRowRtl = false;
-  uint16_t tableRowsSpannedRemaining = 0;
-  size_t tableRowTextBytes = 0;
-  std::vector<std::unique_ptr<ParsedText>> tableRowCells;
-  std::array<std::vector<std::unique_ptr<TextBlock>>, MAX_GRID_TABLE_COLUMNS> tableCellLines;
-  std::vector<uint32_t> tableLineVisibleOffsets;
-  bool listItemBulletOnly = false;  // true when currentTextBlock has only the <li> bullet
-  CssBorderSide tableBorder;        // grid lines for the current table; invisible when unbordered
-  // Column widths planned from a pre-scan of the table's markup; 0 columns = equal widths.
-  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> tableColumnWidths{};
-  uint8_t tableColumnCount = 0;
-  struct TableColumnMeasure {
-    uint16_t minWidth[MAX_GRID_TABLE_COLUMNS] = {};   // longest word
-    uint16_t prefWidth[MAX_GRID_TABLE_COLUMNS] = {};  // longest unwrapped line
-    uint8_t columns = 0;
-  };
-
-  // A font-size span that opens a block and holds all of its text sizes the whole block,
-  // e.g. <p><span class="big">Chapter One</span></p>. Text after the span cancels it.
-  struct InlineSizeState {
-    float scale = 1.0f;
-    int depth = -1;  // outermost sizing span
-    bool valid = false;
-    bool open = false;
-  } inlineSize;
-
-  // Tracks the innermost open <ul>/<ol> so <li> knows whether to number itself,
-  // bullet itself, or (list-style-type: none) emit no marker at all. Pushed on
-  // <ul>/<ol> open, popped on close, so nested lists restart their own counter
-  // without disturbing the parent list's.
+  int tableRowIndex = 0;
+  int tableColIndex = 0;
+  int pendingListMarkerDepth = -1;
   struct ListContext {
-    bool ordered = false;    // true for <ol>, false for <ul>
-    bool styleNone = false;  // true when list-style-type: none is set on this list
-    int counter = 0;         // incremented before each direct <li>; used as its number when ordered
-    int depth = 0;           // parser depth at open time; matches the depth seen in endElement
-                             // for the same tag, so a hidden nested list's close can't pop
-                             // an outer list's context
+    bool ordered = false;
+    bool styleNone = false;
+    int32_t nextValue = 1;
+    int depth = 0;
   };
-  std::vector<ListContext> listStack;
+  std::array<ListContext, MAX_BLOCK_STYLE_DEPTH> listContexts_{};
+  size_t listContextCount_ = 0;
+  bool currentTableCellIsHeader = false;
+  uint8_t currentTableCellColSpan = 1;
+  uint32_t currentTableCellVisibleOffset = 0;
+  std::unique_ptr<BufferedTable> currentTableBuffer = nullptr;
+  std::unique_ptr<CompactTableLayout> currentCompactTable = nullptr;
+  bool compactTableFlattened = false;
+  bool compactTableUnsupported = false;
+  bool compactTableTopSpacingApplied = false;
+  uint8_t compactFragmentColumnCount = 0;
+  uint16_t compactFragmentHeight = 1;
+  uint32_t compactFragmentVisibleOffset = 0;
+  std::vector<TableFragmentRow> compactFragmentRows;
+  std::vector<FootnoteEntry> compactFragmentFootnotes;
+  std::vector<CssAncestorEntry> ancestorStack_;
 
-  // Anchor-to-page mapping: tracks which page each HTML id attribute lands on. A deque grows in
-  // small chunks, so a long chapter never needs one large free block (a vector doubling past 512
-  // anchors needs ~28 KB contiguous, and a failed allocation aborts).
+  // Anchor-to-page mapping: tracks which page each HTML id attribute lands on
+  // Grow anchors in small chunks instead of reallocating one chapter-sized block (#4040).
   int completedPageCount = 0;
   std::deque<std::pair<std::string, uint16_t>> anchorData;
-  std::string pendingAnchorId;          // deferred until after previous text block is flushed
+  std::string pendingAnchorId;  // deferred until after previous text block is flushed
+  bool pendingAnchorFromInlineA = false;
   std::vector<std::string> tocAnchors;  // the list of anchors that are TOC chapter boundaries
   uint16_t xpathParagraphIndex = 0;
   uint16_t xpathListItemIndex = 0;
-  // Canonical reading-position counter: zero-based Unicode codepoints in visible
-  // <body> text. Token offsets flow through line breaking so every completed page
-  // records the first source character it renders.
-  uint32_t visibleTextOffset = 0;
-  uint32_t partWordVisibleOffset = 0;
-  uint32_t currentPageVisibleOffset = 0;
-  bool currentPageVisibleOffsetSet = false;
-  bool insideBody = false;
-  bool htmlEnded_ = false;
-  bool syntheticCharacterData = false;
-  uint16_t nonVisibleTextDepth = 0;
+  uint16_t currentTextBlockParagraphIndex = 0;
+  uint16_t currentTextBlockListItemIndex = 0;
+  uint16_t currentPageParagraphIndex = 0;
+  uint16_t currentPageListItemIndex = 0;
 
   // Footnote link tracking
   bool insideFootnoteLink = false;
   int footnoteLinkDepth = -1;
-  uint8_t currentFootnoteLinkId = 0;
   FootnoteEntry currentFootnote = {};
+  uint8_t nextFootnoteLinkId = 1;
   int currentFootnoteLinkTextLen = 0;
   std::vector<std::pair<int, FootnoteEntry>> pendingFootnotes;  // <wordIndex, entry>
   int wordsExtractedInBlock = 0;
-  // Latched when a ParsedText could not be created (OOM). Together with
-  // ParsedText::hadDroppedWords() this turns layout OOM into ParseStatus::Error
-  // so the section build fails readably instead of emitting pages with holes.
-  bool layoutOom = false;
-  bool stopRequested = false;
 
-  // Resumable parse state. The one-shot parseAndBuildPages() drives these
-  // internally; the incremental section builder drives them across render ticks
-  // so a large single chapter can yield between pages instead of blocking the UI
-  // until the whole thing is laid out. parseFile_ and the expat parser stay alive
-  // for the lifetime of the parse so it can be paused and resumed at buffer
-  // boundaries.
-  ChapterEventCache eventCache_;
-  std::string eventCachePath_;
-  bool allowCacheReplay_ = true;
-  bool sourceComplete_ = false;
-  XML_Parser xmlParser_ = nullptr;
-  HalFile parseFile_;
-  uint32_t parseStartTime_ = 0;
-  bool progressPopupFired_ = false;
+  struct PendingPublisherPageMarker {
+    int wordIndex = 0;
+    char label[16] = {};
+  };
+  std::vector<PendingPublisherPageMarker> pendingPublisherPageMarkers;
 
   void updateEffectiveInlineStyle();
-  void startNewTextBlock(const BlockStyle& blockStyle, bool paragraphEnd = true);
+  uint32_t publisherFamily(uint32_t family) const;
+  void skipCurrentElement();
+  void skipDescendantsOfCurrentElement();
+  bool shouldAbortForLowMemory(const char* stage);
+  bool startNewPage(const char* reason);
+  void startNewTextBlock(const BlockStyle& blockStyle);
   void flushPendingAnchor();
-  void completeCurrentPage();
-  void emitCurrentPage();
-  void noteContent(int top, int bottom);
-  int lastLineGlyphBottom() const;
-  void openBoxScope(BlockStyle& ownStyle, const CssStyle& cssStyle);
-  void closeBoxScope();
-  void emitBoxSegment(const BoxScope& box, bool closing);
-  void layoutCurrentBlock(bool includeLastLine);
-  bool measureTableColumns(HalFile& file, TableColumnMeasure& out) const;
-  void planTableColumns(const TableColumnMeasure& measure);
-  void applyPendingPageBreak();
-  void pushBlockStyle(const BlockStyle& accumulated);
+  void addPendingPublisherPageMarker(const char* label);
+  void attachPendingPublisherPageMarkers(int yPos);
   void flushPartWordBuffer();
-  void breakTextLine(const BlockStyle& style);
-  void fallbackTableRowToStacked();
-  void closeTableCell();
-  void finishTableRow();
-  void addTableRowSeparator();
-  void setCurrentPageVisibleOffset(uint32_t offset);
-  void makePages(bool includeLastLine = true, bool paragraphEnd = true);
-  void applyBlockFontScale(BlockStyle& blockStyle, const CssStyle& cssStyle, const char* tagName) const;
-  int fontIdForScale(float scale) const;
-  int prepareBlockFont(ParsedText& text, float scale);
-  static EpdFontFamily::Style fontStyleForTextDecoration(CssTextDecoration decoration);
+  void queueInlinePadding(const CssStyle& cssStyle);
+  void flushLongTextRunIfNeeded(bool force = false, bool flushLastLine = false);
+  size_t bufferedWordsBeforeLayoutLimit() const;
+  uint16_t textRunBytesBeforeLayoutLimit() const;
+  void markCurrentPageFromCurrentTextBlock();
+  void markCurrentPageFromCurrentElement();
+  void setCurrentPageVisibleOffset(uint32_t offset, uint32_t referenceOffset = UINT32_MAX);
+  void completeCurrentPage();
+  void makePages(bool completeBlock = true);
+  int textRowHeight(TextBlock& line, int rowFont) const;
+  int effectiveLineHeight() const;
+  bool isPreviewBuild() const { return !previewAnchor.empty() && previewMaxPages > 0; }
+  bool isScanningForPreviewAnchor() const { return isPreviewBuild() && !previewAnchorFound; }
+  bool handlePreviewScanStart(const XML_Char** atts);
+  void locatePreviewBlockStart();
+  void startPreviewAtAnchor();
+  void stopPreviewIfPageLimitReached();
+  bool usesSimpleCssLookup() const { return renderMode != EpubRenderMode::CrossInkDefault; }
+  bool flattensTables() const { return renderMode != EpubRenderMode::CrossInkDefault; }
+  bool isLightMode() const { return renderMode == EpubRenderMode::Light; }
+  bool honorsPublisherDecorations() const { return renderMode != EpubRenderMode::Light; }
+  void pushCssAncestor(int depth, const char* tag, std::string_view classAttr, std::string_view idAttr = {});
+  void pushBlockFontStyle(const CssStyle& cssStyle);
   static void applyDirectionToEntry(StyleStackEntry& entry, const CssStyle& css);
-  static void applyTextDecorationToEntry(StyleStackEntry& entry, const CssStyle& css);
-  static void applyInlinePresentationToEntry(StyleStackEntry& entry, const CssStyle& css);
+  static void applyInheritedTextStyle(StyleStackEntry& entry, const CssStyle& css);
   static void applyVerticalAlignToEntry(StyleStackEntry& entry, const CssStyle& css);
-  void pushBlockTextStyleEntry(const CssStyle& cssStyle);
-  void pushDecorationStyleEntry(CssTextDecoration defaultDecoration, const CssStyle& cssStyle);
-  void emitHorizontalRule(const BlockStyle& blockStyle);
-  static void XMLCALL recordingStart(void* data, const XML_Char* name, const XML_Char** atts);
-  static void XMLCALL recordingEnd(void* data, const XML_Char* name);
-  static void XMLCALL recordingText(void* data, const XML_Char* text, int length);
-  static void XMLCALL recordingDefault(void* data, const XML_Char* text, int length);
+  void emitHorizontalRule(const BlockStyle& blockStyle, bool visible);
+  void finalizeCurrentTableCell();
+  void emitBufferedTableAsParagraphs(BufferedTable& table);
+  void emitBufferedTableAsFragments(BufferedTable& table);
+  bool streamCurrentTableRow();
+  bool flushStreamingTableFragment(BufferedTable& table);
+  void emitStreamingTableRowsAsParagraphs(BufferedTable& table);
+  void finishStreamingTable(BufferedTable& table);
+  bool flushCompactTableFragment();
+  bool emitCompactTableRow(TableFragmentRow& row, std::vector<std::shared_ptr<TextBlock>>& flatLines,
+                           const std::vector<FootnoteEntry>& footnotes, uint32_t visibleTextOffset,
+                           uint8_t fragmentColumnCount, bool flatten);
+  void finishCompactTable();
+  void fallbackStreamingTableToParagraphs(const char* reason);
+  void emitCurrentTableBuffer();
+  void fallbackCurrentTableBufferToParagraphs(const char* reason);
+  void flushMalformedPartialContent();
+  bool appendMalformedMarkupWarningPage();
+  // Whole-section advance prewarm: scan the HTML bytes for unique codepoints, then load
+  // their advances. beginParse() runs it in one go; a deferred one runs one bounded
+  // slice per background build tick (prewarmSectionAdvanceStep).
+  struct AdvancePrewarm {
+    std::unique_ptr<uint32_t[]> codepoints;
+    std::unique_ptr<uint8_t[]> buffer;
+    std::unique_ptr<UniqueCodepointSet> unique;
+    size_t offset = 0;  // next HTML byte to scan
+    uint32_t cpCount = 0;
+    uint32_t fedCount = 0;  // codepoints already handed to the font
+    uint32_t utf8Accumulator = 0;
+    uint8_t utf8Remaining = 0;
+    bool inTag = false;
+    bool inEntity = false;
+    bool hitCap = false;
+    bool scanned = false;
+    uint32_t busyMs = 0;
+  };
+  std::unique_ptr<AdvancePrewarm> advancePrewarm_;
+  bool deferAdvancePrewarm_ = false;
+  bool advancePrewarmPending_ = false;
+  std::unique_ptr<AdvancePrewarm> startAdvancePrewarm() const;
+  void scanAdvancePrewarmChunk(AdvancePrewarm& state, FsFile& file) const;
+  void feedAdvancePrewarm(AdvancePrewarm& state, uint32_t maxCount) const;
+  void prewarmSectionAdvanceTable(FsFile& file) const;
   // XML callbacks
   static void XMLCALL startElement(void* userData, const XML_Char* name, const XML_Char** atts);
   static void XMLCALL characterData(void* userData, const XML_Char* s, int len);
@@ -297,76 +404,70 @@ class ChapterHtmlSlimParser final : public ChapterParser {
   static void XMLCALL endElement(void* userData, const XML_Char* name);
 
  public:
-  void setCaptureFootnotes(const bool capture) override { captureFootnotes = capture; }
-  void setForceBold(const bool bold) override { forceBold = bold; }
   explicit ChapterHtmlSlimParser(
-      std::shared_ptr<Epub> epub, const std::string& filepath, GfxRenderer& renderer, const int fontId,
-      const float lineCompression, const bool extraParagraphSpacing, const uint8_t paragraphAlignment,
+      Epub& epub, const std::string& filepath, GfxRenderer& renderer, const int fontId, const float lineCompression,
+      const bool extraParagraphSpacing, const bool forceParagraphIndents, const uint8_t paragraphAlignment,
       const uint16_t viewportWidth, const uint16_t viewportHeight, const bool hyphenationEnabled,
-      const bool focusReadingEnabled,
-      const std::function<void(std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t)>& completePageFn,
+      const bool focusReadingEnabled, const bool guideReadingEnabled, const uint8_t wordSpacing,
+      const std::function<void(std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t, uint32_t)>& completePageFn,
       const bool embeddedStyle, const std::string& contentBase, const std::string& imageBasePath,
       const uint8_t imageRendering = 0, std::vector<std::string> tocAnchors = {},
-      const std::function<void()>& popupFn = nullptr, const CssParser* cssParser = nullptr,
-      std::string eventCachePath = {}, const bool allowCacheReplay = true)
+      const std::function<void()>& popupFn = nullptr, CssParser* cssParser = nullptr,
+      const EpubRenderMode renderMode = EpubRenderMode::CrossInkDefault, std::string previewAnchor = {},
+      const uint16_t previewMaxPages = 0, const bool trackReferenceCharacters = false,
+      const int8_t characterSpacing = 0)
 
-      : epub(epub),
+      : epub(&epub),
         filepath(filepath),
         renderer(renderer),
+        completePageFn(completePageFn),
+        popupFn(popupFn),
+        trackReferenceCharacters(trackReferenceCharacters),
         fontId(fontId),
         lineCompression(lineCompression),
         extraParagraphSpacing(extraParagraphSpacing),
+        forceParagraphIndents(forceParagraphIndents),
         paragraphAlignment(paragraphAlignment),
         viewportWidth(viewportWidth),
         viewportHeight(viewportHeight),
         hyphenationEnabled(hyphenationEnabled),
         focusReadingEnabled(focusReadingEnabled),
-        completePageFn(completePageFn),
-        popupFn(popupFn),
+        guideReadingEnabled(guideReadingEnabled),
+        wordSpacing(std::min<uint8_t>(wordSpacing, WordSpacing::MAX_VALUE)),
+        characterSpacing(characterSpacing),
         cssParser(cssParser),
         embeddedStyle(embeddedStyle),
         imageRendering(imageRendering),
         contentBase(contentBase),
         imageBasePath(imageBasePath),
-        tocAnchors(std::move(tocAnchors)),
-        eventCachePath_(std::move(eventCachePath)),
-        allowCacheReplay_(allowCacheReplay) {}
+        renderMode(renderMode),
+        previewAnchor(std::move(previewAnchor)),
+        previewMaxPages(previewMaxPages),
+        tocAnchors(std::move(tocAnchors)) {}
 
-  ~ChapterHtmlSlimParser() override;
-  void setTextSpacing(const int8_t character, const uint8_t wordPercent) override {
-    characterSpacing = character;
-    wordSpacingPercent = wordPercent;
-  }
-  void setParagraphIndentSpaces(const uint8_t spaces) override { paragraphIndentSpaces = spaces; }
-
-  // One-shot parse: builds every page before returning (begin + step* + finish).
+  ~ChapterHtmlSlimParser();
+  uint32_t getVisibleTextLength() const { return visibleTextOffset; }
+  uint32_t getReferenceTextLength() const { return referenceTextOffset; }
   bool parseAndBuildPages();
+  static uint32_t publisherBodyFontFamily(const std::string& path, const CssParser& css);
+  void setRuled(bool enabled) { ruled = enabled; }
+  void setPublisherFonts(PublisherFonts mode) { publisherFonts = mode; }
+  void setDeferAdvancePrewarm(bool defer) { deferAdvancePrewarm_ = defer; }
+  bool prewarmSectionAdvanceStep();
+  bool beginParse();
+  ParseStatus parseStep();
+  bool finishParse();  // flush the trailing page and tear down; returns true
+  void abortParse();   // tear down without flushing (error / abandon)
+  void releaseInputFile();
 
-  // Resumable parse, for the incremental section builder. Drive as:
-  //   if (!beginParse()) fail;
-  //   loop: switch (parseStep()) { More: keep going / yield; Done: finishParse(); Error: abortParse(); }
-  // Pages are emitted via completePageFn as they complete during parseStep(), so
-  // the caller can stop once enough pages are built and resume on a later tick.
-  bool beginParse() override;
-  ParseStatus parseStep() override;
-  bool finishParse() override;  // flush the trailing page and tear down; false on OOM/stop
-  void abortParse() override;   // tear down without flushing (error / abandon)
-  // Safe from completePageFn; cleanup waits until the active callback returns.
-  void requestStop();
-
-  void addLineToPage(std::unique_ptr<TextBlock> line, uint32_t visibleOffset);
-  const std::deque<std::pair<std::string, uint16_t>>& getAnchors() const override { return anchorData; }
+  void addLineToPage(std::shared_ptr<TextBlock> line, uint32_t visibleOffset, uint32_t referenceOffset);
+  const std::deque<std::pair<std::string, uint16_t>>& getAnchors() const { return anchorData; }
+  bool wasLowMemoryFallbackTriggered() const { return lowMemoryImageFallback; }
+  bool wasLowMemoryAbortTriggered() const { return lowMemoryAbort; }
 
   // Byte progress of the in-flight parse, used to estimate a still-building section's total page
   // count (a giant single-spine book never fully lays out, so its real count is unknown). Valid
   // between beginParse() and finishParse()/abortParse().
-  bool hadEventCacheReadError() const override { return eventCache_.hadReadError(); }
-  size_t parseBytesConsumed() override {
-    return (eventCache_.replaying() || eventCache_.hadReadError()) ? eventCache_.bytesConsumed()
-                                                                   : (parseFile_ ? parseFile_.position() : 0);
-  }
-  size_t parseTotalBytes() override {
-    return (eventCache_.replaying() || eventCache_.hadReadError()) ? eventCache_.totalBytes()
-                                                                   : (parseFile_ ? parseFile_.size() : 0);
-  }
+  size_t parseBytesConsumed() { return parseFile_ ? parseFile_.position() : parseFileOffset_; }
+  size_t parseTotalBytes() { return parseFileSize_; }
 };

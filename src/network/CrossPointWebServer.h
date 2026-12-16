@@ -1,15 +1,10 @@
 #pragma once
 
 #include <ArduinoJson.h>
-#include <BoardConfig.h>
 #include <HalStorage.h>
-#include <NetworkUdp.h>
 #include <WebServer.h>
-#if !FREEINK_DEVICE_STICKY
 #include <WebSocketsServer.h>
-#endif
 
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,7 +19,6 @@ struct FileInfo {
 
 class CrossPointWebServer {
  public:
-#if !FREEINK_DEVICE_STICKY
   struct WsUploadStatus {
     bool inProgress = false;
     size_t received = 0;
@@ -42,71 +36,20 @@ class CrossPointWebServer {
     String path = "/";
     size_t size = 0;
     bool success = false;
+    int errorStatus = 0;
     String error = "";
 
     // Upload write buffer - batches small writes into larger SD card operations
     // 4KB is a good balance: large enough to reduce syscall overhead, small enough
-    // to keep individual write times short and avoid watchdog issues
+    // to keep individual write times short and the server responsive
     static constexpr size_t UPLOAD_BUFFER_SIZE = 4096;  // 4KB buffer
-    std::unique_ptr<uint8_t[]> buffer;
+    std::vector<uint8_t> buffer;
     size_t bufferPos = 0;
+
+    UploadState() { buffer.resize(UPLOAD_BUFFER_SIZE); }
   } upload;
-#endif
 
-  // WHICH SURFACE this server exposes. Three, not a boolean, because the reason
-  // the old flag existed applies again with a different answer.
-  //
-  // The reader's web UI is unauthenticated by design -- a deliberate, temporary
-  // thing you open from a screen and close again. DeveloperOnly exists because
-  // dev mode keeps its server up for as long as the toggle is on, and serving
-  // the file manager persistently would quietly turn "I left dev mode on" into
-  // "anyone on this network can browse my card".
-  //
-  // WallpapersOnly exists for the same reason one step further: the Wallpapers
-  // app puts an address in a QR CODE and invites you to scan it, which is the
-  // opposite of deliberate-and-temporary. Reusing Full there would have meant
-  // /files, /download, /delete, /api/settings, /api/wifi (the saved network
-  // list) and WebDAV over the whole card, all reachable from a code printed on
-  // a screen. It serves one page and takes one upload.
-  enum class Surface : uint8_t {
-#if !FREEINK_DEVICE_STICKY
-    Full,            // the reader's web UI: file manager, settings, WebDAV, WebSocket
-#endif
-    DeveloperOnly,   // /api/dev/* and nothing else
-    WallpapersOnly,  // GET /w, its script, and PUT /w/upload. No dev routes either.
-    // NotesOnly exists for the same reason one step further again: the Notes
-    // app puts an address in a QR code and invites a phone to scan it, and what
-    // is behind that code is ONE note -- the one the reader has open -- not the
-    // card. It serves one page and reads and writes one file, whose path the
-    // app sets before begin() and the client can never name. There is nothing
-    // to validate because nothing is accepted.
-    NotesOnly,
-  };
-
-#if FREEINK_DEVICE_STICKY
-  explicit CrossPointWebServer(Surface surface);
-#else
-  explicit CrossPointWebServer(Surface surface = Surface::Full);
-#endif
-
-  // The one file the NotesOnly surface reads and writes, and the name to show
-  // on the page. Set before begin(); the client never names either, which
-  // deletes the traversal question rather than answering it.
-  // `isList` is the KIND, from the reader, which is the only side that knows it
-  // for an empty note: a note made with + NOTE and a list made with + LIST are
-  // both an empty file until their first line.
-  void setNotesFile(const std::string& path, const std::string& displayName, const bool isList) {
-    notesPath = path;
-    notesName = displayName;
-    notesIsList = isList;
-  }
-  // True once a client has saved, so the app knows to re-read the file rather
-  // than polling the card. Cleared by the reader of it.
-  bool takeNotesChanged() {
-    const bool changed = notesChanged;
-    notesChanged = false;
-    return changed;
-  }
+  CrossPointWebServer();
   ~CrossPointWebServer();
 
   // Start the web server (call after WiFi is connected)
@@ -121,96 +64,69 @@ class CrossPointWebServer {
   // Check if server is running
   bool isRunning() const { return running; }
 
-#if !FREEINK_DEVICE_STICKY
   WsUploadStatus getWsUploadStatus() const;
-#endif
 
-  // An HTTP upload holds handleClient() until its body is read, so this is polled on each chunk.
-  // Returning true drops the client: the upload aborts and its partial file is removed.
-  void setUploadCancelCheck(std::function<bool()> check) { uploadCancelCheck = std::move(check); }
+  // Borrowed callback/context, owned by the activity that owns this server.
+  using UploadCancelCheck = bool (*)(void*);
+  void setUploadCancelCheck(UploadCancelCheck check, void* context) {
+    uploadCancelCheck = check;
+    uploadCancelContext = context;
+  }
 
   // Get the port number
   uint16_t getPort() const { return port; }
 
  private:
   std::unique_ptr<WebServer> server = nullptr;
-#if !FREEINK_DEVICE_STICKY
   std::unique_ptr<WebSocketsServer> wsServer = nullptr;
-#endif
-
   bool running = false;
-  const Surface surface;
-  std::string notesPath;
-  std::string notesName;
-  bool notesIsList = true;
-  bool notesChanged = false;
-#if FREEINK_DEVICE_STICKY
-  static constexpr bool isFull() { return false; }
-#else
-  bool isFull() const { return surface == Surface::Full; }
-#endif
-  bool isDev() const { return surface == Surface::DeveloperOnly; }
-  bool isWallpapers() const { return surface == Surface::WallpapersOnly; }
-  bool isNotes() const { return surface == Surface::NotesOnly; }
-
-  // The wallpaper upload, streamed straight to the card. Separate from
-  // UploadState because it shares nothing with the multipart path: no
-  // filename from the client, no directory from a query string.
-  struct WallUpload {
-    HalFile file;
-    std::string target;  // the .part being written
-    std::string final;   // where it is renamed on success
-    size_t written = 0;
-    bool accepted = false;  // the precondition passed and the file opened
-    bool ok = false;        // the body arrived complete and the rename worked
-    const char* refusal = nullptr;
-  } wallUpload;
   bool apMode = false;  // true when running in AP mode, false for STA mode
   uint16_t port = 80;
   uint16_t wsPort = 81;  // WebSocket port
-  NetworkUDP udp;
-  bool udpActive = false;
-  std::function<bool()> uploadCancelCheck;
+  int discoverySocket = -1;
+  void openDiscoverySocket();
+  void closeDiscoverySocket();
+  void answerDiscovery() const;
+  UploadCancelCheck uploadCancelCheck = nullptr;
+  void* uploadCancelContext = nullptr;
   bool dropUploadIfCancelled() const;
+  void abortUpload(UploadState& state, const char* error = "Upload aborted") const;
+  void abortFontUpload();
 
-#if !FREEINK_DEVICE_STICKY
   // WebSocket upload state
   void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length);
   static void wsEventCallback(uint8_t num, WStype_t type, uint8_t* payload, size_t length);
   void abortWsUpload(const char* tag);
 
   // File scanning
-  void scanFiles(const char* path, const std::function<void(FileInfo)>& callback) const;
+  using FileVisitor = void (*)(const FileInfo& info, void* context);
+  bool scanFiles(const char* path, FileVisitor visitor, void* context) const;
   String formatFileSize(size_t bytes) const;
   bool isEpubFile(const String& filename) const;
-#endif
 
   // Request handlers
   void handleRoot() const;
   void handleJszip() const;
+  void handleStyleCss() const;
+  void handleLogo() const;
   void handleNotFound() const;
   void handleStatus() const;
   void handleFileList() const;
   void handleFileListData() const;
   void handleDownload() const;
-  // Streams an already-open file to the client in 4KB chunks, feeding the
-  // watchdog per write and aborting cleanly (rather than looping past a dead
-  // connection) if a write stalls. Caller sets headers/content-length and
-  // closes the file.
-  void streamFileToClient(HalFile& file) const;
-#if !FREEINK_DEVICE_STICKY
   void handleUpload(UploadState& state) const;
   void handleUploadPost(UploadState& state) const;
   void handleCreateFolder() const;
   void handleRename() const;
   void handleMove() const;
   void handleDelete() const;
-#endif
 
   // Settings handlers
   void handleSettingsPage() const;
   void handleGetSettings() const;
   void handlePostSettings();
+  void handleGetStatusBars() const;
+  void handlePostStatusBars();
 
   // Font management handlers
   void handleFontsPage() const;
@@ -224,13 +140,15 @@ class CrossPointWebServer {
     HalFile file;
     std::string familyName;
     std::string filePath;
+    std::string stagePath;
     bool valid = false;
-    bool magicChecked = false;
-    bool isVector = false;  // .ttf/.otf upload (PSRAM boards only) vs .cpfont
+    int errorStatus = 0;
     size_t bytesWritten = 0;
     static constexpr size_t BUFFER_SIZE = 4096;
-    std::unique_ptr<uint8_t[]> buffer;
+    std::vector<uint8_t> buffer;
     size_t bufferPos = 0;
+
+    FontUploadState() { buffer.resize(BUFFER_SIZE); }
   } fontUpload;
 
   // OPDS server handlers
@@ -238,56 +156,14 @@ class CrossPointWebServer {
   void handlePostOpdsServer();
   void handleDeleteOpdsServer();
 
-  // Developer Mode endpoints. Present in every build, refused unless the
-  // setting is on AND the caller carries a token from a successful pair.
-  void handleDevPair();
-
-  // The Wallpapers surface.
-  void handleWallpaperPage() const;
-  void handleNotesPage() const;
-  void handleNotesText();
-  void handleNotesSave();
-  void handleWallpaperScript() const;
-  void handleWallpaperUpload();      // the reply, after the body
-  void handleWallpaperUploadData();  // the raw body, streamed
-  void handleDevFlash();
-  void handleDevUpload();      // POST completion
-  void handleDevUploadData();  // streaming body
-  void handleDevDisable();
-  void handleDevCrash();
-  void handleDevLog();
-#if CROSSPOINT_DEV_SERIAL_BRIDGE
-  void handleDevInput();
-  void handleDevScreen();
-  void handleDevSerial();
-#endif
-  struct DevUploadState {
-    HalFile file;
-    size_t written = 0;
-    bool ok = false;
-    bool authorised = false;  // decided at UPLOAD_FILE_START, answered at the end
-  } devUpload;
-  // Shared gate for every /api/dev/ route except pairing. Sends the refusal
-  // itself and returns false, so each handler is one line of guard.
-  // True for settings that must never be writable over the network, whatever
-  // the surface. See the definition for why devMode is one.
-  static bool isLocalOnlySetting(const char* key);
-  bool devAuthorised();
-  // Same test as devAuthorised() but SILENT. The upload data callback runs
-  // while the request body is still being parsed, and calling server->send()
-  // there corrupts the server and reboots the device -- a remote reset any
-  // unpaired caller could trigger. So the callback decides with this and the
-  // completion handler is the only thing that answers.
-  bool devTokenOk() const;
-
   // Wi-Fi credential handlers
   void handleGetWifiNetworks() const;
   void handlePostWifiNetwork();
   void handleDeleteWifiNetwork();
-
   // Missing or malformed JSON sends a 400 response and returns false.
   bool readJsonBody(JsonDocument& out) const;
   void sendJson(const JsonDocument& doc) const;
+  bool rejectIfPluginsDisabled() const;
   void handlePluginList() const;  // GET  /api/plugins   -> discovered plugins
   void handlePluginFile() const;  // GET  /plugin?name&file -> serve SD file
   void handleRelay();             // POST /api/relay     -> device makes an HTTP(S) call
@@ -312,8 +188,8 @@ class CrossPointWebServer {
   // {plugin, action, args}; any open page hosting the plugin (File Manager,
   // Settings, or the headless /plugins-run page) claims and executes it, then
   // posts the result. The firmware only stores small JSON blobs — plugin logic
-  // never runs on-device. Fixed pool inside this (heap-allocated, web-session
-  // lifetime) object: no allocation per job, oldest finished slot recycled.
+  // never runs on-device. Lazily allocated fixed pool, owned for this web session:
+  // no allocation per job, oldest finished slot recycled.
   struct PluginJob {
     uint32_t id = 0;         // 0 = empty slot
     uint32_t claim = 0;      // current claim; a completion must echo it
@@ -331,7 +207,7 @@ class CrossPointWebServer {
   static constexpr uint8_t JOB_ERROR = 4;
   static constexpr size_t MAX_PLUGIN_JOBS = 6;
   static constexpr uint32_t PLUGIN_JOB_LEASE_MS = 10UL * 60 * 1000;
-  PluginJob pluginJobs[MAX_PLUGIN_JOBS];
+  std::unique_ptr<PluginJob[]> pluginJobs;
   uint32_t nextPluginJobId = 1;
   uint32_t nextPluginJobClaim = 1;
   PluginJob* allocPluginJob();
@@ -347,4 +223,6 @@ class CrossPointWebServer {
   // measured with them resident during a large transfer).
   void suspendTransferServices();
   void resumeTransferServices();
+  void releasePluginRequest();
+  void streamFileToClient(HalFile& file) const;
 };

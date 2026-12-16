@@ -1,283 +1,219 @@
-#include <ClippingStore.h>
 #include <HalStorage.h>
-#include <gtest/gtest.h>
+#include <uzlib.h>
+
+#include <cassert>
+#include <cstdlib>
+#include <new>
+
+#include "ClippingStore.h"
+#include "activities/reader/ReadingStatsUtils.h"
 
 namespace {
-using Result = ClippingStore::AddResult;
-Result add(ClippingStore& store, const std::string& text = "one", const char* title = "Chapter") {
-  return store.addClipping(0, 0, 0, 1, 0, 0, 1, title, 0, text, 1, 0, 3);
+bool failArray = false;
 }
-std::string storePath() {
-  for (const auto& [path, node] : fake::files)
-    if (path.ends_with(".bin")) return path;
-  return "";
+void* operator new[](size_t size, const std::nothrow_t&) noexcept {
+  if (std::exchange(failArray, false)) return nullptr;
+  return std::malloc(size ? size : 1);
+}
+void operator delete[](void* bytes) noexcept { std::free(bytes); }
+void operator delete[](void* bytes, const std::nothrow_t&) noexcept { std::free(bytes); }
+bool ReadingStatsDate::isValid() const { return false; }
+uint32_t readingStatsDayIndex(const ReadingStatsDate&) { return 0; }
+void SyncPending::SessionMarker::mark(const std::string&, uint8_t) {}
+
+namespace {
+constexpr char BOOK[] = "/book.epub";
+ClippingStore& store = ClippingStore::getInstance();
+template <class T>
+void pod(std::string& out, T value) {
+  out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+void string(std::string& out, const std::string& value) {
+  pod(out, static_cast<uint32_t>(value.size()));
+  out += value;
+}
+std::string path() {
+  return "/.crosspoint/clippings/epub_" + std::to_string(uzlib_crc32(BOOK, sizeof(BOOK) - 1, 0)) + ".bin";
+}
+std::string bytes(const std::string& name) {
+  const auto& v = fake::files.at(name)->bytes;
+  return {v.begin(), v.end()};
+}
+std::string fixture(uint8_t version = 7, uint16_t count = 2, uint32_t sourceStart = UINT32_MAX,
+                    uint32_t sourceEnd = UINT32_MAX) {
+  std::string out;
+  pod(out, version);
+  pod(out, count);
+  string(out, "Title");
+  string(out, "Author");
+  string(out, BOOK);
+  if (version >= 5) {
+    pod(out, uint16_t(1));
+    string(out, version >= 6 ? "0123456789abcdefdeleted" : "legacy-deleted");
+  }
+  for (uint16_t i = 0; i < count; ++i) {
+    for (uint16_t x : {i, uint16_t(0), uint16_t(0), uint16_t(1), uint16_t(0), uint16_t(2), uint16_t(3), uint16_t(0)})
+      pod(out, x);
+    pod(out, uint32_t(0));
+    if (version >= 3) pod(out, uint32_t(123));
+    if (version >= 4) pod(out, uint16_t(UINT16_MAX));
+    if (version >= 7) {
+      pod(out, sourceStart);
+      pod(out, sourceEnd);
+    }
+    if (version >= 5) {
+      string(out, version >= 6 ? "0123456789abcdefexisting" : "legacy");
+      pod(out, uint8_t(version >= 6 ? 3 : 1));
+    }
+    out.append(CLIPPING_CHAPTER_TITLE_MAX, '\0');
+    if (version == 1)
+      pod(out, uint32_t(7));
+    else
+      pod(out, uint16_t(7));
+    out += "passage";
+  }
+  return out;
+}
+bool load() { return store.loadForBook(BOOK, "Title", "Author", "epub"); }
+auto add() { return store.addClipping(0, 0, 0, 1, 0, 2, 3, "Chapter", 0, "new passage", UINT16_MAX, 123); }
+void reset() {
+  failArray = false;
+  store.unload();
+  fake::reset();
+}
+void cannotMutate(const std::string& original) {
+  assert(!store.hasClippings());
+  assert(add() == ClippingStore::AddResult::SaveFailed);
+  assert(!store.removeClippingAt(0));
+  assert(!store.cacheResolvedLayoutRange(0, 0, 0, 1, 123));
+  assert(!store.saveToFile());
+  store.clearAll();
+  store.unload();
+  assert(bytes(path()) == original);
 }
 }  // namespace
-
-TEST(ClippingStore, FailedLoadCannotPublishOrOverwriteValidPrefix) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  ASSERT_EQ(add(store), Result::Added);
-  ASSERT_EQ(add(store, "two"), Result::Added);
-  store.unload();
-  auto& bytes = fake::files.at(storePath())->bytes;
-  bytes.pop_back();
-  const auto damaged = bytes;
-  EXPECT_FALSE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  EXPECT_EQ(store.clippingCount(), 0u);
-  EXPECT_EQ(add(store), Result::SaveFailed);
-  EXPECT_FALSE(store.saveToFile());
-  EXPECT_FALSE(store.prepareSync());
-  store.unload();
-  EXPECT_EQ(bytes, damaged);
-  ASSERT_TRUE(store.loadForBook("/other.epub", "Other", "", "epub"));
-  ASSERT_EQ(add(store), Result::Added);
-  EXPECT_FALSE(store.loadForBook("/bad.txt", "", "", "unsupported"));
-  EXPECT_EQ(store.clippingCount(), 0u);
-  EXPECT_EQ(add(store), Result::SaveFailed);
-}
-
-TEST(ClippingStore, AllocationFailureKeepsOldIndexAndUnloadReleasesIt) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  for (int i = 0; i < 16; ++i) ASSERT_EQ(add(store), Result::Added);
-  fake::failAlloc = 0;
-  EXPECT_EQ(add(store), Result::SaveFailed);
-  EXPECT_EQ(store.clippingCount(), 16u);
-  std::string text;
-  EXPECT_TRUE(store.readClippingText(3, text));
-  EXPECT_EQ(text, "one");
-  store.unload();
-  EXPECT_EQ(store.clippingAt(0), nullptr);
-  EXPECT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  EXPECT_EQ(store.clippingCount(), 16u);
-}
-
-TEST(ClippingStore, CountLimitAndHeaderLimitsRoundTrip) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  for (unsigned i = 0; i < CLIPPING_MAX_PER_BOOK - 1; ++i) ASSERT_EQ(add(store), Result::Added);
-  store.unload();
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  EXPECT_EQ(add(store), Result::Added);
-  EXPECT_EQ(add(store), Result::LimitReached);
-  store.unload();
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  EXPECT_EQ(store.clippingCount(), CLIPPING_MAX_PER_BOOK);
-  const auto original = fake::files.at(storePath())->bytes;
-  store.unload();
-  ASSERT_TRUE(store.loadForBook("/book.epub", std::string(4097, 'x'), "Author", "epub"));
-  EXPECT_FALSE(store.removeClippingAt(0));
-  store.unload();
-  EXPECT_EQ(fake::files.at(storePath())->bytes, original);
-}
-
-TEST(ClippingStore, GrowthKeepsRecordsInPlaceAndDeletionRollsBackAcrossBlocks) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  const Clipping* first = nullptr;
-  for (unsigned i = 0; i < 33; ++i) {
-    Clipping clipping;
-    snprintf(clipping.id, sizeof(clipping.id), "clip-%u", i);
-    const std::string text = std::to_string(i);
-    clipping.textLength = text.size();
-    ASSERT_TRUE(store.applyRemote(clipping, text, false));
-    if (i == 0) first = store.clippingAt(0);
-    EXPECT_EQ(store.clippingAt(0), first);
-  }
-  const auto path = storePath();
-  const auto original = fake::files.at(path)->bytes;
-  // The journal succeeds; the store rewrite fails after records have shifted.
-  fake::failWrite = 1;
-  EXPECT_FALSE(store.removeClippingAt(15));
-  ASSERT_EQ(store.clippingCount(), 33u);
-  EXPECT_EQ(fake::files.at(path)->bytes, original);
-  for (unsigned i = 0; i < 33; ++i) {
+int main() {
+  // Every readable version still loads and rewrites in CrossInk's v7 format.
+  for (uint8_t version = 1; version <= 7; ++version) {
+    reset();
+    fake::add(path(), fixture(version));
+    assert(load());
+    assert(store.clippingCount() == 2);
     std::string text;
-    ASSERT_TRUE(store.readClippingText(i, text));
-    EXPECT_EQ(text, std::to_string(i));
-  }
-  const Clipping removed = *store.clippingAt(15);
-  fake::failWrite = 0;
-  EXPECT_FALSE(store.applyRemote(removed, "", true));
-  EXPECT_EQ(store.clippingCount(), 33u);
-  ASSERT_TRUE(store.applyRemote(removed, "", true));
-  ASSERT_TRUE(store.removeClippingAt(15));
-  store.unload();
-  // Fail partway through allocating blocks while loading, then retry.
-  fake::failAlloc = 1;
-  EXPECT_FALSE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  EXPECT_EQ(store.clippingCount(), 0u);
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  ASSERT_EQ(store.clippingCount(), 31u);
-  for (unsigned i = 0; i < 31; ++i) {
-    std::string text;
-    ASSERT_TRUE(store.readClippingText(i, text));
-    EXPECT_EQ(text, std::to_string(i < 15 ? i : i + 2));
-  }
-}
-
-TEST(ClippingStore, OffsetAllocationFailureDoesNotCreateTempFile) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  ASSERT_EQ(add(store), Result::Added);
-  const auto path = storePath();
-  const auto original = fake::files.at(path)->bytes;
-  fake::failAlloc = 0;
-  EXPECT_EQ(add(store, "two"), Result::SaveFailed);
-  EXPECT_EQ(store.clippingCount(), 1u);
-  EXPECT_EQ(fake::files.at(path)->bytes, original);
-  EXPECT_FALSE(Storage.exists((path + ".tmp").c_str()));
-  EXPECT_EQ(add(store, "two"), Result::Added);
-}
-
-TEST(ClippingStore, ShortDeletionAppendRollsBackAndRetryCanSync) {
-  for (const bool failedRollback : {false, true}) {
-    fake::reset();
-    ClippingStore store;
-    ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-    ASSERT_EQ(add(store), Result::Added);
-    ASSERT_EQ(add(store, "two"), Result::Added);
-    ASSERT_TRUE(store.prepareSync());
-    const std::string firstId = store.clippingAt(0)->id;
-    const std::string secondId = store.clippingAt(1)->id;
-    ASSERT_TRUE(store.removeClippingAt(0));
-    const auto journalPath = storePath() + ".deleted";
-    const auto original = fake::files.at(journalPath)->bytes;
-    fake::shortWrite = 1;
-    if (failedRollback) fake::failTruncate = 0;
-    EXPECT_FALSE(store.removeClippingAt(0));
-    ASSERT_EQ(store.clippingCount(), 1u);
-    if (failedRollback) {
-      EXPECT_EQ(fake::files.at(journalPath)->bytes.size(), original.size() + 1);
-    } else {
-      EXPECT_EQ(fake::files.at(journalPath)->bytes, original);
-    }
-    ASSERT_TRUE(store.removeClippingAt(0));
+    assert(store.readClippingText(1, text) && text == "passage");
+    assert(add() == ClippingStore::AddResult::Added);
     store.unload();
-    ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-    uint32_t offset = 0;
-    char id[65];
-    ASSERT_TRUE(store.nextDeletion(offset, id));
-    EXPECT_EQ(id, firstId);
-    ASSERT_TRUE(store.nextDeletion(offset, id));
-    EXPECT_EQ(id, secondId);
-    ASSERT_TRUE(store.nextDeletion(offset, id));
-    EXPECT_EQ(id[0], '\0');
-    EXPECT_EQ(fake::files.at(journalPath)->bytes.size(), 130u);
-    EXPECT_TRUE(store.finishDeletions());
+    assert(load());
+    assert(store.clippingCount() == 3);
   }
-}
-
-TEST(ClippingStore, InterruptedDeletionTailRecoversBeforeReading) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  ASSERT_EQ(add(store), Result::Added);
-  ASSERT_TRUE(store.prepareSync());
-  const std::string expectedId = store.clippingAt(0)->id;
-  ASSERT_TRUE(store.removeClippingAt(0));
-  const auto journalPath = storePath() + ".deleted";
-  const auto original = fake::files.at(journalPath)->bytes;
-  fake::files.at(journalPath)->bytes.push_back('x');
+  reset();
+  assert(load());
+  assert(store.addClipping(0, 1, 2, 3, 0, 5, 6, "Chapter", 1, "same passage", UINT16_MAX, 123, 100, 180) ==
+         ClippingStore::AddResult::Added);
   store.unload();
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  uint32_t offset = 0;
-  char id[65];
-  fake::failTruncate = 0;
-  EXPECT_FALSE(store.nextDeletion(offset, id));
-  EXPECT_EQ(offset, 0u);
-  ASSERT_TRUE(store.nextDeletion(offset, id));
-  EXPECT_EQ(id, expectedId);
-  EXPECT_EQ(fake::files.at(journalPath)->bytes, original);
-  ASSERT_TRUE(store.nextDeletion(offset, id));
-  EXPECT_EQ(id[0], '\0');
-  ASSERT_TRUE(store.finishDeletions());
-  fake::add(journalPath, "x");
-  offset = 0;
-  ASSERT_TRUE(store.nextDeletion(offset, id));
-  EXPECT_EQ(id[0], '\0');
-  EXPECT_TRUE(fake::files.at(journalPath)->bytes.empty());
-}
-
-TEST(ClippingStore, Utf8TitleAndFailedDeletionPreserveRecord) {
-  fake::reset();
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
-  ASSERT_EQ(add(store, "one", (std::string(46, 'x') + "가").c_str()), Result::Added);
-  EXPECT_EQ(std::string(store.clippingAt(0)->chapterTitle), std::string(46, 'x'));
-  fake::failWrite = 0;
-  EXPECT_FALSE(store.removeClippingAt(0));
-  ASSERT_EQ(store.clippingCount(), 1u);
-  std::string text;
-  EXPECT_TRUE(store.readClippingText(0, text));
-  EXPECT_EQ(text, "one");
-}
-
-TEST(ClippingStore, MovesFolderWithClipsAndDeletionJournalAndRollsBackFailure) {
-  for (const int failure : {-1, 0, 1, 2, 3}) {
-    fake::reset();
-    fake::add("/books/sub/book.epub");
-    ClippingStore store;
-    ASSERT_TRUE(store.loadForBook("/books/sub/book.epub", "Book", "Author", "epub"));
-    ASSERT_EQ(add(store), Result::Added);
-    ASSERT_EQ(add(store, "two"), Result::Added);
-    ASSERT_TRUE(store.prepareSync());
-    ASSERT_TRUE(store.removeClippingAt(0));
-    store.unload();
-    const auto oldStore = storePath();
-    const auto original = fake::files.at(oldStore)->bytes;
-    const auto deleted = fake::files.at(oldStore + ".deleted")->bytes;
-    fake::failRename = failure;
-    const bool moved = ClippingStore::moveBook("/books", "/renamed");
-    if (moved) {
-      EXPECT_FALSE(Storage.exists("/books/sub/book.epub"));
-      EXPECT_TRUE(Storage.exists("/renamed/sub/book.epub"));
-      EXPECT_FALSE(Storage.exists(oldStore.c_str()));
-      ASSERT_TRUE(store.loadForBook("/renamed/sub/book.epub", "", "", "epub"));
-      EXPECT_EQ(store.clippingCount(), 1u);
-      std::string text;
-      EXPECT_TRUE(store.readClippingText(0, text));
-      EXPECT_EQ(text, "two");
-      uint32_t offset = 0;
-      char id[65];
-      EXPECT_TRUE(store.nextDeletion(offset, id));
-      EXPECT_NE(id[0], 0);
-    } else {
-      EXPECT_TRUE(Storage.exists("/books/sub/book.epub"));
-      EXPECT_FALSE(Storage.exists("/renamed/sub/book.epub"));
-      EXPECT_EQ(fake::files.at(oldStore)->bytes, original);
-      EXPECT_EQ(fake::files.at(oldStore + ".deleted")->bytes, deleted);
+  assert(load());
+  assert(store.clippingAt(0)->sourceStart == 100 && store.clippingAt(0)->sourceEnd == 180);
+  reset();
+  fake::add(path(), fixture(6));
+  assert(load());
+  assert(!store.cacheSourceRange(0, 20, UINT32_MAX));
+  assert(store.cacheSourceRange(0, UINT32_MAX, 40));
+  store.unload();
+  assert(load());
+  assert(store.clippingAt(0)->sourceStart == 20 && store.clippingAt(0)->sourceEnd == 40);
+  reset();
+  const auto invalidSource = fixture(7, 1, 40, 20);
+  fake::add(path(), invalidSource);
+  assert(!load());
+  cannotMutate(invalidSource);
+  reset();
+  assert(load());
+  assert(store.addClipping(0, 0, 0, 1, 0, 0, 1, "", 0, "fragment", UINT16_MAX, 123, UINT32_MAX, 0) ==
+         ClippingStore::AddResult::Added);
+  store.unload();
+  assert(load());
+  assert(clippingSourceRangeBlocked(*store.clippingAt(0)));
+  assert(!store.cacheSourceRange(0, 0, 20));
+  bool edgeMatch = false;
+  assert(store.clippingTextMatchesEdges(*store.clippingAt(0), "frag", "ment", edgeMatch) && edgeMatch);
+  assert(store.clippingTextMatchesEdges(*store.clippingAt(0), "other", "ment", edgeMatch) && !edgeMatch);
+  reset();
+  fake::add(path(), fixture(6));
+  assert(load());
+  assert(store.cacheSourceRange(0, UINT32_MAX, 0));
+  assert(clippingSourceRangeBlocked(*store.clippingAt(0)));
+  assert(store.clippingAt(0)->layoutSignature == 0);
+  // Every truncation boundary, including a complete first record and partial second.
+  for (uint8_t version = 1; version <= 7; ++version) {
+    const std::string good = fixture(version);
+    for (size_t cut = 0; cut < good.size(); ++cut) {
+      reset();
+      const auto truncated = good.substr(0, cut);
+      fake::add(path(), truncated);
+      assert(!load());
+      cannotMutate(truncated);
     }
   }
-}
-
-TEST(ClippingStore, MoveRefusesExistingDestinationHistoryAndDeleteCleansSidecars) {
-  fake::reset();
-  fake::add("/one.epub");
-  ClippingStore store;
-  ASSERT_TRUE(store.loadForBook("/one.epub", "One", "", "epub"));
-  ASSERT_EQ(add(store), Result::Added);
+  const std::string good = fixture();
+  reset();
+  std::string huge;
+  pod(huge, uint8_t(4));
+  pod(huge, uint16_t(1));
+  pod(huge, UINT32_MAX);
+  fake::add(path(), huge);
+  assert(!load());
+  cannotMutate(huge);
+  reset();
+  fake::add(path(), good);
+  failArray = true;
+  assert(!load());
+  cannotMutate(good);
+  reset();
+  assert(load());
+  failArray = true;
+  assert(add() == ClippingStore::AddResult::SaveFailed);
+  assert(!store.hasClippings());
+  assert(!fake::files.contains(path()));
+  assert(add() == ClippingStore::AddResult::Added);
+  // Allocation failure during a rewrite leaves both disk and index intact.
+  const auto saved = bytes(path());
+  failArray = true;
+  assert(add() == ClippingStore::AddResult::SaveFailed);
+  assert(store.clippingCount() == 1 && bytes(path()) == saved);
   store.unload();
-  ASSERT_TRUE(store.loadForBook("/two.epub", "Two", "", "epub"));
-  ASSERT_EQ(add(store, "two"), Result::Added);
+  reset();
+  fake::add(path(), fixture(4, CLIPPING_MAX_PER_BOOK));
+  assert(load());
+  assert(add() == ClippingStore::AddResult::LimitReached);
+  reset();
+  fake::add(path() + ".bak", good);
+  assert(load());
+  assert(store.clippingCount() == 2);
+  assert(fake::files.contains(path()) && !fake::files.contains(path() + ".bak"));
+  reset();
+  fake::add(path() + ".bak", good);
+  fake::failRename = 0;
+  assert(!load());
+  assert(add() == ClippingStore::AddResult::SaveFailed);
   store.unload();
-  EXPECT_FALSE(ClippingStore::moveBook("/one.epub", "/two.epub"));
-  EXPECT_TRUE(Storage.exists("/one.epub"));
-  EXPECT_TRUE(ClippingStore::deleteForFilePath("/two.epub", "epub"));
-  EXPECT_TRUE(ClippingStore::moveBook("/one.epub", "/two.epub"));
-  const auto path = storePath();
-  fake::add(path + ".deleted", std::string(65, 'x'));
-  fake::add(path + ".bak");
-  fake::add(path + ".tmp");
-  EXPECT_TRUE(ClippingStore::deleteForFilePath("/two.epub", "epub"));
-  EXPECT_FALSE(Storage.exists(path.c_str()));
-  EXPECT_FALSE(Storage.exists((path + ".deleted").c_str()));
-  EXPECT_FALSE(Storage.exists((path + ".bak").c_str()));
-  EXPECT_FALSE(Storage.exists((path + ".tmp").c_str()));
+  assert(bytes(path() + ".bak") == good && !fake::files.contains(path()));
+  reset();
+  fake::add(path(), good);
+  assert(load());
+  assert(!store.loadForBook(BOOK, "T", "A", "xtc"));
+  cannotMutate(good);
+  reset();
+  fake::add(path(), good);
+  assert(load());
+  fake::failWrite = 0;
+  assert(!store.removeClippingAt(0));
+  assert(store.clippingCount() == 2 && bytes(path()) == good);
+  fake::failSyncPath = path() + ".tmp";
+  assert(!store.removeClippingAt(0));
+  assert(store.clippingCount() == 2 && bytes(path()) == good);
+  fake::failClosePath = path() + ".tmp";
+  assert(!store.removeClippingAt(0));
+  assert(store.clippingCount() == 2 && bytes(path()) == good);
+  assert(store.saveToFile());
+  reset();
 }

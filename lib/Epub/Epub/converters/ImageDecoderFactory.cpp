@@ -1,5 +1,7 @@
 #include "ImageDecoderFactory.h"
 
+#include <Arduino.h>
+#include <FsHelpers.h>
 #include <Logging.h>
 #include <Memory.h>
 
@@ -29,19 +31,30 @@ ImageToFramebufferDecoder* ImageDecoderFactory::getDecoder(const std::string& im
   if (JpegToFramebufferConverter::supportsFormat(ext)) {
     if (!jpegDecoder) {
       jpegDecoder = makeUniqueNoThrow<JpegToFramebufferConverter>();
-      if (!jpegDecoder) LOG_ERR("DEC", "OOM: JPEG decoder");
+      if (!jpegDecoder) {
+        LOG_ERR("DEC", "OOM: JPEG framebuffer decoder (%u free, %u max alloc)", ESP.getFreeHeap(),
+                ESP.getMaxAllocHeap());
+        return nullptr;
+      }
     }
     return jpegDecoder.get();
   } else if (PngToFramebufferConverter::supportsFormat(ext)) {
     if (!pngDecoder) {
       pngDecoder = makeUniqueNoThrow<PngToFramebufferConverter>();
-      if (!pngDecoder) LOG_ERR("DEC", "OOM: PNG decoder");
+      if (!pngDecoder) {
+        LOG_ERR("DEC", "OOM: PNG framebuffer decoder (%u free, %u max alloc)", ESP.getFreeHeap(),
+                ESP.getMaxAllocHeap());
+        return nullptr;
+      }
     }
     return pngDecoder.get();
   } else if (GifToFramebufferConverter::supportsFormat(ext)) {
     if (!gifDecoder) {
       gifDecoder = makeUniqueNoThrow<GifToFramebufferConverter>();
-      if (!gifDecoder) LOG_ERR("DEC", "OOM: GIF decoder");
+      if (!gifDecoder) {
+        LOG_ERR("DEC", "OOM: GIF decoder");
+        return nullptr;
+      }
     }
     return gifDecoder.get();
   }
@@ -50,4 +63,11 @@ ImageToFramebufferDecoder* ImageDecoderFactory::getDecoder(const std::string& im
   return nullptr;
 }
 
-bool ImageDecoderFactory::isFormatSupported(const std::string& imagePath) { return getDecoder(imagePath) != nullptr; }
+bool ImageDecoderFactory::isFormatSupported(const std::string& imagePath) {
+  return FsHelpers::hasJpgExtension(imagePath) || FsHelpers::hasPngExtension(imagePath) ||
+         FsHelpers::hasGifExtension(imagePath);
+}
+
+bool ImageDecoderFactory::supportsMemorySource(const std::string& imagePath) {
+  return FsHelpers::hasJpgExtension(imagePath) || FsHelpers::hasPngExtension(imagePath);
+}

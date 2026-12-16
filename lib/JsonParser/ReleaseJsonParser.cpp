@@ -11,76 +11,64 @@ void safeCopy(char* dst, size_t dstSize, const char* src, size_t srcLen) {
   dst[n] = '\0';
 }
 
+void copyGithubSha256Digest(char* dst, size_t dstSize, const char* value, size_t valueLen) {
+  static constexpr char kSha256Prefix[] = "sha256:";
+  static constexpr size_t kSha256PrefixLen = sizeof(kSha256Prefix) - 1;
+  static constexpr size_t kSha256HexLen = 64;
+  if (valueLen != kSha256PrefixLen + kSha256HexLen || memcmp(value, kSha256Prefix, kSha256PrefixLen) != 0) return;
+
+  safeCopy(dst, dstSize, value + kSha256PrefixLen, valueLen - kSha256PrefixLen);
+}
+
 }  // namespace
 
-ReleaseJsonParser::ReleaseJsonParser()
+ReleaseJsonParser::ReleaseJsonParser(AssetMatcher assetMatcher)
     : parser(JsonCallbacks{this, sOnKey, sOnString, sOnNumber, sOnBool, sOnNull, sOnObjectStart, sOnObjectEnd,
-                           sOnArrayStart, sOnArrayEnd}) {
-  safeCopy(firmwareAssetName, sizeof(firmwareAssetName), "firmware.bin", sizeof("firmware.bin") - 1);
+                           sOnArrayStart, sOnArrayEnd}),
+      assetMatcher(assetMatcher) {
   reset();
 }
 
-void ReleaseJsonParser::setFirmwareAssetName(const char* name) {
-  safeCopy(firmwareAssetName, sizeof(firmwareAssetName), name, strlen(name));
-}
-
-void ReleaseJsonParser::setListMode(bool enabled) { listMode = enabled; }
-
 void ReleaseJsonParser::reset() {
   parser.reset();
-  releaseChosen = false;
   position = Position::TOP_LEVEL;
   lastKey = LastKey::NONE;
   depth = 0;
   assetDepth = 0;
   tagName[0] = '\0';
   firmwareUrl[0] = '\0';
+  firmwareSha256[0] = '\0';
   firmwareSize = 0;
   tagFound = false;
   firmwareFound = false;
   currentAssetName[0] = '\0';
   currentAssetUrl[0] = '\0';
+  currentAssetSha256[0] = '\0';
   currentAssetSize = 0;
 }
 
-void ReleaseJsonParser::feed(const char* data, size_t len) {
-  // List mode: the newest qualifying release is already chosen; later (older)
-  // releases must not overwrite it, so the rest of the stream is dropped.
-  if (releaseChosen) return;
-  parser.feed(data, len);
-}
+void ReleaseJsonParser::feed(const char* data, size_t len) { parser.feed(data, len); }
 
 bool ReleaseJsonParser::foundTag() const { return tagFound; }
 bool ReleaseJsonParser::foundFirmware() const { return firmwareFound; }
 const char* ReleaseJsonParser::getTagName() const { return tagName; }
 const char* ReleaseJsonParser::getFirmwareUrl() const { return firmwareUrl; }
 size_t ReleaseJsonParser::getFirmwareSize() const { return firmwareSize; }
+const char* ReleaseJsonParser::getFirmwareSha256() const { return firmwareSha256; }
 
 void ReleaseJsonParser::commitAsset() {
-  if (!releaseChosen && strcmp(currentAssetName, firmwareAssetName) == 0) {
+  const bool matchesFirmware =
+      assetMatcher != nullptr ? assetMatcher(currentAssetName) : strcmp(currentAssetName, "firmware.bin") == 0;
+  if (!firmwareFound && matchesFirmware) {
     memcpy(firmwareUrl, currentAssetUrl, sizeof(firmwareUrl));
+    memcpy(firmwareSha256, currentAssetSha256, sizeof(firmwareSha256));
     firmwareSize = currentAssetSize;
     firmwareFound = true;
   }
   currentAssetName[0] = '\0';
   currentAssetUrl[0] = '\0';
+  currentAssetSha256[0] = '\0';
   currentAssetSize = 0;
-}
-
-void ReleaseJsonParser::endRelease() {
-  // One feed() can carry several releases, so the choice is also guarded here,
-  // in commitAsset() and on tag_name, not only at the top of feed().
-  if (releaseChosen) return;
-  if (tagFound && firmwareFound) {
-    releaseChosen = true;
-    return;
-  }
-  // This release carries no firmware for us (or no tag): forget it, try the next.
-  tagName[0] = '\0';
-  firmwareUrl[0] = '\0';
-  firmwareSize = 0;
-  tagFound = false;
-  firmwareFound = false;
 }
 
 // -- SAX callbacks (static trampolines) -------------------------------------
@@ -90,7 +78,7 @@ void ReleaseJsonParser::sOnKey(void* ctx, const char* key, size_t len) {
 
   switch (self->position) {
     case Position::TOP_LEVEL:
-      if (self->depth == self->releaseDepth()) {
+      if (self->depth == 1) {
         if (len == 8 && memcmp(key, "tag_name", 8) == 0)
           self->lastKey = LastKey::TAG_NAME;
         else if (len == 6 && memcmp(key, "assets", 6) == 0)
@@ -107,6 +95,10 @@ void ReleaseJsonParser::sOnKey(void* ctx, const char* key, size_t len) {
           self->lastKey = LastKey::ASSET_URL;
         else if (len == 4 && memcmp(key, "size", 4) == 0)
           self->lastKey = LastKey::ASSET_SIZE;
+        else if (len == 6 && memcmp(key, "sha256", 6) == 0)
+          self->lastKey = LastKey::ASSET_SHA256;
+        else if (len == 6 && memcmp(key, "digest", 6) == 0)
+          self->lastKey = LastKey::ASSET_DIGEST;
         else
           self->lastKey = LastKey::NONE;
       }
@@ -121,7 +113,7 @@ void ReleaseJsonParser::sOnString(void* ctx, const char* value, size_t len) {
 
   switch (self->lastKey) {
     case LastKey::TAG_NAME:
-      if (!self->releaseChosen && self->position == Position::TOP_LEVEL && self->depth == self->releaseDepth()) {
+      if (self->position == Position::TOP_LEVEL && self->depth == 1) {
         safeCopy(self->tagName, sizeof(self->tagName), value, len);
         self->tagFound = true;
       }
@@ -133,6 +125,14 @@ void ReleaseJsonParser::sOnString(void* ctx, const char* value, size_t len) {
     case LastKey::ASSET_URL:
       if (self->position == Position::IN_ASSET_OBJECT && self->assetDepth == 1)
         safeCopy(self->currentAssetUrl, sizeof(self->currentAssetUrl), value, len);
+      break;
+    case LastKey::ASSET_SHA256:
+      if (self->position == Position::IN_ASSET_OBJECT && self->assetDepth == 1)
+        safeCopy(self->currentAssetSha256, sizeof(self->currentAssetSha256), value, len);
+      break;
+    case LastKey::ASSET_DIGEST:
+      if (self->position == Position::IN_ASSET_OBJECT && self->assetDepth == 1)
+        copyGithubSha256Digest(self->currentAssetSha256, sizeof(self->currentAssetSha256), value, len);
       break;
     default:
       break;
@@ -168,6 +168,7 @@ void ReleaseJsonParser::sOnObjectStart(void* ctx) {
       self->assetDepth = 1;
       self->currentAssetName[0] = '\0';
       self->currentAssetUrl[0] = '\0';
+      self->currentAssetSha256[0] = '\0';
       self->currentAssetSize = 0;
       self->lastKey = LastKey::NONE;
       break;
@@ -184,8 +185,6 @@ void ReleaseJsonParser::sOnObjectEnd(void* ctx) {
   switch (self->position) {
     case Position::TOP_LEVEL:
       if (self->depth > 0) self->depth--;
-      // List mode: depth 1 is the array itself, so dropping back to it closes a release.
-      if (self->listMode && self->depth == 1) self->endRelease();
       break;
     case Position::IN_ASSET_OBJECT:
       self->assetDepth--;
@@ -205,7 +204,7 @@ void ReleaseJsonParser::sOnArrayStart(void* ctx) {
 
   switch (self->position) {
     case Position::TOP_LEVEL:
-      if (self->lastKey == LastKey::ASSETS && self->depth == self->releaseDepth()) {
+      if (self->lastKey == LastKey::ASSETS && self->depth == 1) {
         self->position = Position::IN_ASSETS_ARRAY;
       } else {
         self->depth++;

@@ -5,12 +5,12 @@
 #include <HalDisplay.h>
 #include <stdint.h>
 
-#include <cassert>
+#include "DitherUtils.h"
 
 // Direct framebuffer writer that eliminates per-pixel overhead from the image
 // rendering hot path.  Pre-computes orientation transform as linear coefficients
-// and caches render-mode state so the inner loop is: one multiply, one add,
-// one shift, and one AND per pixel — no branches, no method calls.
+// and caches render-mode state so pixel writes avoid renderer method calls.
+// The standalone viewer may map shades to B&W; inline pages supply final pixels.
 //
 // Caller is responsible for ensuring (outX, outY) are within screen bounds.
 // ImageBlock::render() already validates this before entering the pixel loop,
@@ -18,8 +18,10 @@
 struct DirectPixelWriter {
   uint8_t* fb;
   GfxRenderer::RenderMode mode;
-  bool absolute = false;
-  bool ditherBw = false;       // images on a B/W-only page: dither in BW, skip the gray planes
+  bool grayscale;
+  bool finalMonochrome;
+  bool absoluteGray;
+  int logicalRow;
   uint16_t displayWidthBytes;  // Runtime framebuffer stride (X4: 100, X3: 99)
   // Active write target: for tiled grayscale, fb is the band scratch, originY is
   // the band's top physical row, and clipRows is the band height. Off-band
@@ -37,15 +39,17 @@ struct DirectPixelWriter {
 
   // Row-precomputed: the Y-dependent portion of the physical coords
   int rowPhyXBase, rowPhyYBase;
-  int rowLogicalY;
 
-  void init(GfxRenderer& renderer) {
+  void init(GfxRenderer& renderer, const bool imageGrayscale = true, const bool monoPixels = false) {
     fb = renderer.getWriteTarget();
     originY = renderer.getWriteOriginY();
     clipRows = renderer.getWriteRows();
     mode = renderer.getRenderMode();
-    absolute = renderer.grayPlanesAreAbsolute();
-    ditherBw = renderer.imagesDitheredInBw();
+    absoluteGray = renderer.grayPlanesAreAbsolute();
+    // Night Mode suppresses grayscale overlays, so its BW image must retain
+    // midtones through dithering instead of leaving an unfinished silhouette.
+    grayscale = imageGrayscale && !renderer.isDisplayInverted();
+    finalMonochrome = monoPixels;
     displayWidthBytes = renderer.getDisplayWidthBytes();
 
     const int phyW = renderer.getDisplayWidth();
@@ -103,74 +107,36 @@ struct DirectPixelWriter {
   // Call once per row before the column loop.
   // Pre-computes the Y-dependent portion so writePixel() only needs the X part.
   inline void beginRow(int logicalY) {
-    rowLogicalY = logicalY;
+    logicalRow = logicalY;
     rowPhyXBase = phyXBase + logicalY * phyXStepY;
     rowPhyYBase = phyYBase + logicalY * phyYStepY;
-  }
-
-  // For the current row (set via beginRow), narrow [colStart, colEnd) to the
-  // columns whose pixels fall inside the active strip band. writePixel() would
-  // clip the rest anyway, but on a strip pass that is most of a full-page image
-  // (only ~one strip-height worth of columns survive in portrait); skipping them
-  // here avoids the per-pixel unpack+transform entirely. For full-frame passes
-  // (clipRows == panel height) the range is unchanged. xBase is the logical X of
-  // column 0; the band test mirrors writePixel(): 0 <= phyY - originY < clipRows.
-  inline void bandColRange(int xBase, int width, int& colStart, int& colEnd) const {
-    // init() only ever sets phyYStepX to 0, +1, or -1; the +1/-1 solve below
-    // relies on that.
-    assert(phyYStepX == 0 || phyYStepX == 1 || phyYStepX == -1);
-    colStart = 0;
-    colEnd = width;
-    if (phyYStepX == 0) {
-      // phyY is constant across the row: the whole row is in-band or out.
-      const int sy = rowPhyYBase - originY;
-      if (static_cast<unsigned>(sy) >= static_cast<unsigned>(clipRows)) colEnd = 0;
-      return;
-    }
-    // phyY = rowPhyYBase + logicalX * phyYStepX (phyYStepX is +1 or -1).
-    // Solve originY <= phyY <= originY + clipRows - 1 for logicalX.
-    const int loY = originY;
-    const int hiY = originY + clipRows - 1;
-    int xLo, xHi;
-    if (phyYStepX > 0) {
-      xLo = loY - rowPhyYBase;
-      xHi = hiY - rowPhyYBase;
-    } else {
-      xLo = rowPhyYBase - hiY;
-      xHi = rowPhyYBase - loY;
-    }
-    const int cs = xLo - xBase;
-    const int ce = xHi - xBase + 1;  // exclusive
-    if (cs > colStart) colStart = cs;
-    if (ce < colEnd) colEnd = ce;
-    if (colStart < 0) colStart = 0;
-    if (colEnd > width) colEnd = width;
-    if (colStart > colEnd) colStart = colEnd;
   }
 
   // Write a single 2-bit dithered pixel value to the framebuffer.
   // Must be called after beginRow() for the current row.
   // No bounds checking — caller guarantees coordinates are valid.
-  inline void writePixel(int logicalX, uint8_t pixelValue, bool writeWhiteInBw = false) const {
+  inline void writePixel(int logicalX, uint8_t pixelValue) const {
     // Determine whether to draw based on render mode
     bool draw;
     bool state;
     switch (mode) {
       case GfxRenderer::BW:
-        if (ditherBw) {
-          // 2x2 Bayer cell (0 2 / 3 1): dark gray inks 3 of 4 pixels, light gray 1 of 4.
-          static constexpr uint8_t BAYER[4] = {0, 2, 3, 1};
-          const uint8_t threshold = BAYER[((rowLogicalY & 1) << 1) | (logicalX & 1)];
-          state = pixelValue == 0 || (pixelValue == 1 && threshold < 3) || (pixelValue == 2 && threshold < 1);
-        } else {
-          state = pixelValue < 3;
-        }
-        draw = writeWhiteInBw || state;
+        // For inline monochrome use the final black/white pixel unchanged.
+        // Keep the standalone viewer's existing four-level fallback.
+        draw = finalMonochrome ? pixelValue == 0
+               : grayscale
+                   ? pixelValue < 3
+                   : pixelValue * 85 <
+                         bayer4x4[(logicalRow + (logicalX >> 2)) & 3][(logicalX + (logicalRow >> 2)) & 3] * 16 + 8;
+        // Replace white pixels too: a redraw can start from an image whose
+        // polarity was already preserved, rather than a cleared background.
+        state = draw;
+        draw = true;
         break;
       case GfxRenderer::GRAYSCALE_MSB:
       case GfxRenderer::GRAYSCALE_LSB: {
-        if (ditherBw) return;  // the text-AA pass must leave the dithered image as drawn
-        const auto pixel = grayPlanePixel(pixelValue, mode == GfxRenderer::GRAYSCALE_MSB, absolute);
+        if (finalMonochrome) return;
+        const auto pixel = grayPlanePixel(pixelValue, mode == GfxRenderer::GRAYSCALE_MSB, absoluteGray);
         draw = pixel.write;
         state = pixel.black;
         break;

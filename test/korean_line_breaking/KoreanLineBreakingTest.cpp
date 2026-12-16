@@ -1,10 +1,10 @@
 #include <Epub/ParsedText.h>
+#include <Epub/WordSpacing.h>
 #include <Epub/blocks/TextBlock.h>
 #include <Epub/hyphenation/Hyphenator.h>
 #include <GfxRenderer.h>
 #include <gtest/gtest.h>
 
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,16 +22,16 @@ std::vector<Line> layout(const std::vector<const char*>& words, const bool hyphe
   BlockStyle style;
   style.alignment = CssTextAlign::Justify;
   style.textIndentDefined = true;
-  ParsedText text(hyphenation, false, style, 0);
+  ParsedText text(false, false, hyphenation, false, false, 0, style);
   for (const char* word : words) text.addWord(word, EpdFontFamily::REGULAR);
   std::vector<Line> lines;
-  text.layoutAndExtractLines(renderer, 0, width, [&](std::unique_ptr<TextBlock> block, auto) {
+  EXPECT_TRUE(text.layoutAndExtractLines(renderer, 0, width, [&](std::shared_ptr<TextBlock> block, uint32_t, uint32_t) {
     auto& line = lines.emplace_back();
     for (uint16_t i = 0; i < block->wordCount(); ++i) {
       line.words.emplace_back(block->wordText(i));
       line.xpos.push_back(block->wordXpos(i));
     }
-  });
+  }));
   return lines;
 }
 
@@ -95,139 +95,203 @@ TEST(KoreanLineBreaking, HyphenationOnSplitsBetweenDigitAndHangul) {
   EXPECT_EQ(wordsOf(lines), expected);
 }
 
-TEST(ClippingAnchors, SourceCoverageSurvivesWrappingAndHyphenation) {
+TEST(KoreanLineBreaking, JustifiedWordsKeepNaturalSyllableSpacing) {
+  Hyphenator::setPreferredLanguage("ko");
+  const auto lines = layout({"가나", "다라", "마바", "사아"}, false, 60);
+  const std::vector<std::vector<std::string>> expected{{"가나", "다라", "마바"}, {"사아"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+  ASSERT_FALSE(lines.empty());
+  EXPECT_EQ(lines[0].xpos, (std::vector<int16_t>{0, 22, 44}));
+}
+
+TEST(KoreanLineBreaking, HangulGluedAcrossInlineStyleStaysTogether) {
   Hyphenator::setPreferredLanguage("ko");
   GfxRenderer renderer;
-  for (const int width : {50, 180}) {
-    for (const bool hyphenation : {false, true}) {
-      BlockStyle style;
-      style.textIndentDefined = true;
-      ParsedText text(hyphenation, false, style, 0);
-      text.addWord("가나", EpdFontFamily::REGULAR, false, false, 100);
-      text.addWord("다라마바사아", EpdFontFamily::REGULAR, false, false, 103);
-      text.addWord("자", EpdFontFamily::REGULAR, false, false, 110);
-      unsigned coverage[11] = {};
-      text.layoutAndExtractLines(renderer, 0, width, [&](std::unique_ptr<TextBlock> block, auto) {
-        ASSERT_TRUE(block->valid());
-        for (uint16_t i = 0; i < block->wordCount(); ++i) {
-          const auto range = block->wordSourceRange(i);
-          ASSERT_GE(range.start, 100u);
-          ASSERT_LE(range.end, 111u);
-          ASSERT_LT(range.start, range.end);
-          for (uint32_t offset = range.start; offset < range.end; ++offset) ++coverage[offset - 100];
-        }
-      });
-      for (unsigned i = 0; i < 11; ++i) {
-        EXPECT_EQ(coverage[i], i == 2 || i == 9 ? 0u : 1u) << "width=" << width << " offset=" << i;
-      }
+  BlockStyle style;
+  style.alignment = CssTextAlign::Left;
+  style.textIndentDefined = true;
+  ParsedText text(false, false, false, false, false, 0, style);
+  text.addWord("가나", EpdFontFamily::REGULAR);
+  text.addWord("한국", EpdFontFamily::REGULAR);
+  text.addWord("어", EpdFontFamily::BOLD, false, /*attachToPrevious=*/true);
+  std::vector<std::vector<std::string>> lines;
+  ASSERT_TRUE(text.layoutAndExtractLines(renderer, 0, 40, [&](std::shared_ptr<TextBlock> block, uint32_t, uint32_t) {
+    auto& words = lines.emplace_back();
+    for (uint16_t i = 0; i < block->wordCount(); ++i) words.emplace_back(block->wordText(i));
+  }));
+  const std::vector<std::vector<std::string>> expected{{"가나"}, {"한국", "어"}};
+  EXPECT_EQ(lines, expected);
+}
+
+TEST(KoreanLineBreaking, NegativeWordSpacingTightensLayoutWithoutOverlapping) {
+  GfxRenderer renderer;
+  BlockStyle style;
+  style.alignment = CssTextAlign::Left;
+  style.textIndentDefined = true;
+  int previous = 1000;
+  for (int level = 0; level >= -4; --level) {
+    ParsedText text(false, false, false, false, false, WordSpacing::fromLevel(level), style);
+    text.addWord("AA", EpdFontFamily::REGULAR);
+    text.addWord("BB", EpdFontFamily::REGULAR);
+    int position = 0;
+    ASSERT_TRUE(text.layoutAndExtractLines(renderer, 0, 200, [&](std::shared_ptr<TextBlock> block, uint32_t, uint32_t) {
+      ASSERT_EQ(block->wordCount(), 2);
+      position = block->wordXpos(1);
+    }));
+    EXPECT_GT(position, 16);
+    EXPECT_LE(position, previous);
+    previous = position;
+  }
+  EXPECT_EQ(previous, 17);
+}
+
+TEST(EmDashLineBreaking, HyphenationOffSplitsAcrossLines) {
+  // "foo—" is 4 chars * 8 px = 32 px, fits in 40 px.
+  // "bar" is 3 chars * 8 px = 24 px. Total "foo—bar" is 56 px, which exceeds 40 px.
+  const auto lines = layout({"foo—bar"}, /*hyphenation=*/false, 40);
+  const std::vector<std::vector<std::string>> expected{{"foo—"}, {"bar"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, HyphenationOffKeepsTogetherOnSameLineWithoutGap) {
+  // 80 px fits "foo—" (32 px) and "bar" (24 px).
+  const auto lines = layout({"foo—bar"}, /*hyphenation=*/false, 80);
+  const std::vector<std::vector<std::string>> expected{{"foo—", "bar"}};
+  ASSERT_EQ(wordsOf(lines), expected);
+  // "bar" attaches directly to "foo—" with kerning 0, so xpos is exactly 0 and 32.
+  EXPECT_EQ(lines[0].xpos, (std::vector<int16_t>{0, 32}));
+}
+
+TEST(EmDashLineBreaking, MultiEmDashStaysTogether) {
+  // "foo——" is 5 chars * 8 px = 40 px. Width 45 fits "foo——", but not "bar".
+  const auto lines = layout({"foo——bar"}, /*hyphenation=*/false, 45);
+  const std::vector<std::vector<std::string>> expected{{"foo——"}, {"bar"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, MultipleEmDashesInWordCanBreakAtEitherDash) {
+  // "foo—" (32 px), "bar—" (32 px), "baz" (24 px). Width 40 px.
+  const auto lines = layout({"foo—bar—baz"}, /*hyphenation=*/false, 40);
+  const std::vector<std::vector<std::string>> expected{{"foo—"}, {"bar—"}, {"baz"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, HyphenationOnSplitsWithoutInsertedHyphen) {
+  const auto lines = layout({"foo—bar"}, /*hyphenation=*/true, 40);
+  const std::vector<std::vector<std::string>> expected{{"foo—"}, {"bar"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, MixedCjkAndLatinSplitsAtDash) {
+  // "漢" (8 px), "字—" (16 px), "bar" (24 px). Width 30 px fits "漢字—" (24 px), but not "bar".
+  const auto lines = layout({"漢字—bar"}, /*hyphenation=*/false, 30);
+  const std::vector<std::vector<std::string>> expected{{"漢", "字—"}, {"bar"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, MixedLatinAndCjkSplitsAtDash) {
+  // "foo—" (32 px), "漢" (8 px), "字" (8 px). Width 35 px fits "foo—", but wraps CJK text.
+  const auto lines = layout({"foo—漢字"}, /*hyphenation=*/false, 35);
+  const std::vector<std::vector<std::string>> expected{{"foo—"}, {"漢", "字"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, MixedCjkMultiEmDashStaysTogether) {
+  // "漢" (8 px), "字——" (24 px), "bar" (24 px). Width 35 px fits "漢字——", but wraps "bar".
+  const auto lines = layout({"漢字——bar"}, /*hyphenation=*/false, 35);
+  const std::vector<std::vector<std::string>> expected{{"漢", "字——"}, {"bar"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(EmDashLineBreaking, LeadingDashRunStaysWithFollowingText) {
+  EXPECT_EQ(wordsOf(layout({"a", "——bar"}, false, 44)), (std::vector<std::vector<std::string>>{{"a"}, {"——bar"}}));
+}
+
+TEST(EmDashLineBreaking, NonBreakingHyphenRemainsUnbroken) {
+  EXPECT_EQ(wordsOf(layout({"a", "foo‑bar"}, false, 60)), (std::vector<std::vector<std::string>>{{"a"}, {"foo‑bar"}}));
+}
+
+TEST(EmDashLineBreaking, FocusReadingAndOffsetsSurviveTokenSplit) {
+  GfxRenderer renderer;
+  BlockStyle style;
+  style.textIndentDefined = true;
+  ParsedText text(false, false, false, true, false, 0, style, true);
+  text.addWord("alpha—bravo", EpdFontFamily::REGULAR, false, false, false, 3, 100, 200);
+  int line = 0;
+  ASSERT_TRUE(text.layoutAndExtractLines(renderer, 0, 48,
+                                         [&](std::shared_ptr<TextBlock> block, uint32_t visible, uint32_t reference) {
+                                           ASSERT_EQ(block->wordCount(), 1);
+                                           EXPECT_STREQ(block->wordText(0), line == 0 ? "alpha—" : "bravo");
+                                           EXPECT_EQ(visible, line == 0 ? 100u : 106u);
+                                           EXPECT_EQ(reference, line == 0 ? 200u : 206u);
+                                           EXPECT_GT(block->focusBoundary(0), 0);
+                                           EXPECT_EQ(block->wordLinkId(0), 3);
+                                           ++line;
+                                         }));
+  EXPECT_EQ(line, 2);
+}
+
+TEST(EmDashLineBreaking, InlineStyleBoundaryAfterDashIsBreakable) {
+  GfxRenderer renderer;
+  BlockStyle style;
+  style.textIndentDefined = true;
+  ParsedText text(false, false, false, false, false, 0, style);
+  text.addWord("foo—", EpdFontFamily::REGULAR);
+  text.addWord("bar", EpdFontFamily::BOLD, false, true);
+  std::vector<std::string> lines;
+  ASSERT_TRUE(text.layoutAndExtractLines(renderer, 0, 32, [&](std::shared_ptr<TextBlock> block, uint32_t, uint32_t) {
+    ASSERT_EQ(block->wordCount(), 1);
+    lines.emplace_back(block->wordText(0));
+  }));
+  EXPECT_EQ(lines, (std::vector<std::string>{"foo—", "bar"}));
+}
+
+TEST(EmDashLineBreaking, JustificationDoesNotStretchInsideCompound) {
+  for (const bool hyphenation : {false, true}) {
+    for (const char* compound : {"place-card", "place–card", "place—card"}) {
+      SCOPED_TRACE(compound);
+      const auto lines = layout({"a", compound, "holders", "xxxxxxxxxxxxxxxx"}, hyphenation, 180);
+      ASSERT_GE(lines.size(), 2u);
+      ASSERT_EQ(lines[0].words.size(), 4u);
+      EXPECT_EQ(lines[0].words[2], "card");
+      // Only the two real word spaces share the spare width (28 px).
+      EXPECT_EQ(lines[0].xpos, (std::vector<int16_t>{0, 26, 74, 124}));
     }
   }
 }
 
-TEST(ClippingAnchors, NfcSourceCoverageSurvivesSplitsAndPartialExtraction) {
-  Hyphenator::setPreferredLanguage("ko");
-  GfxRenderer renderer;
-  for (const bool focus : {false, true}) {
-    BlockStyle style;
-    style.textIndentDefined = true;
-    ParsedText text(true, focus, style, 0);
-    // Latin composition, focus punctuation, CJK tokenization, and Hangul L+V+T.
-    text.addWord("Cafe\xCC\x81!中\xE1\x84\x92\xE1\x85\xA1\xE1\x86\xAB國", EpdFontFamily::REGULAR, false, false, 100);
-    text.addWord("끝", EpdFontFamily::REGULAR, false, false, 112);
-    unsigned coverage[13] = {};
-    auto inspect = [&](std::unique_ptr<TextBlock> block, auto) {
-      ASSERT_TRUE(block->valid());
-      for (uint16_t i = 0; i < block->wordCount(); ++i) {
-        const auto range = block->wordSourceRange(i);
-        ASSERT_GE(range.start, 100u);
-        ASSERT_LE(range.end, 113u);
-        ASSERT_LT(range.start, range.end);
-        for (uint32_t offset = range.start; offset < range.end; ++offset) ++coverage[offset - 100];
-      }
-    };
-    text.layoutAndExtractLines(renderer, 0, 32, inspect, false);
-    text.layoutAndExtractLines(renderer, 0, 32, inspect);
-    for (unsigned i = 0; i < 13; ++i) EXPECT_EQ(coverage[i], i == 11 ? 0u : 1u) << "offset=" << i;
-  }
+TEST(EmDashLineBreaking, RealSpaceAfterHyphenStillExpands) {
+  const auto lines = layout({"a", "place-", "card", "holders", "xxxxxxxxxxxxxxxx"}, false, 180);
+  ASSERT_GE(lines.size(), 2u);
+  EXPECT_EQ(lines[0].xpos, (std::vector<int16_t>{0, 20, 80, 124}));
 }
 
-TEST(ClippingAnchors, NfcFocusSegmentsKeepOriginalOffsets) {
-  GfxRenderer renderer;
-  ParsedText text(false, true);
-  text.addWord("Cafe\xCC\x81!a\xCC\x82\xCC\x81", EpdFontFamily::REGULAR, false, false, 100);
-  const uint32_t starts[] = {100, 105, 106};
-  const uint32_t ends[] = {105, 106, 109};
-  unsigned words = 0;
-  text.layoutAndExtractLines(renderer, 0, 200, [&](std::unique_ptr<TextBlock> block, auto) {
-    for (uint16_t i = 0; i < block->wordCount(); ++i) {
-      ASSERT_LT(words, 3u);
-      EXPECT_EQ(block->wordSourceRange(i).start, starts[words]);
-      EXPECT_EQ(block->wordSourceRange(i).end, ends[words]);
-      ++words;
-    }
-  });
-  EXPECT_EQ(words, 3u);
+TEST(EmDashLineBreaking, CjkBoundariesStillJustify) {
+  const auto lines = layout({"漢字漢字漢字"}, false, 38);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_EQ(lines[0].xpos, (std::vector<int16_t>{0, 10, 20, 30}));
 }
 
-TEST(ClippingAnchors, NfcHyphenationMarksSurviveCacheRoundTrip) {
-  Hyphenator::setPreferredLanguage("en");
-  GfxRenderer renderer;
-  const auto path = (std::filesystem::temp_directory_path() / "crosspoint-nfc-hyphens.bin").string();
-  for (const bool focus : {false, true}) {
-    BlockStyle style;
-    style.textIndentDefined = true;
-    ParsedText text(true, focus, style, 0);
-    text.addWord("cafe\xCC\x81teria", EpdFontFamily::REGULAR, false, false, 100);
-    uint32_t previousEnd = 100;
-    unsigned hyphens = 0;
-    text.layoutAndExtractLines(renderer, 0, 40, [&](std::unique_ptr<TextBlock> block, auto) {
-      {
-        HalFile file;
-        ASSERT_TRUE(file.open(path.c_str(), "wb"));
-        ASSERT_TRUE(block->serialize(file));
-      }
-      HalFile file;
-      ASSERT_TRUE(file.open(path.c_str(), "rb"));
-      auto restored = TextBlock::deserialize(file);
-      ASSERT_NE(restored, nullptr);
-      for (uint16_t i = 0; i < restored->wordCount(); ++i) {
-        const auto range = restored->wordSourceRange(i);
-        EXPECT_EQ(range.start, previousEnd);
-        previousEnd = range.end;
-        EXPECT_EQ(restored->wordStyle(i), block->wordStyle(i));
-        EXPECT_EQ(restored->wordHasDiscretionaryHyphen(i), block->wordHasDiscretionaryHyphen(i));
-        if (restored->wordHasDiscretionaryHyphen(i)) ++hyphens;
-      }
-    });
-    EXPECT_EQ(previousEnd, 110u);
-    EXPECT_GT(hyphens, 0u);
-  }
-  std::filesystem::remove(path);
+TEST(KoreanLineBreaking, MixedScriptsKeepBoundariesTouchingHangulTogether) {
+  const auto lines = layout({"ab中가나國cd文"}, false, 300);
+  const std::vector<std::vector<std::string>> expected{{"ab", "中가나國", "cd", "文"}};
+  EXPECT_EQ(wordsOf(lines), expected);
 }
 
-TEST(ClippingAnchors, DenseNfdHangulSurvivesChunkRetirement) {
-  Hyphenator::setPreferredLanguage("ko");
-  GfxRenderer renderer;
-  ParsedText text(true);
-  std::string word;
-  for (int i = 0; i < 22; ++i) word += "\xE1\x84\x92\xE1\x85\xA1\xE1\x86\xAB";
-  for (uint32_t i = 0; i < 6; ++i) text.addWord(word, EpdFontFamily::REGULAR, false, false, 100 + i * 67);
-  uint32_t covered = 0;
-  auto inspect = [&](std::unique_ptr<TextBlock> block, auto) {
-    for (uint16_t i = 0; i < block->wordCount(); ++i) {
-      const auto range = block->wordSourceRange(i);
-      if (range.start >= 100000) {
-        EXPECT_EQ(range.start, 100000u);
-        EXPECT_EQ(range.end, 100005u);
-      } else {
-        EXPECT_EQ((range.start - 100) % 67 % 3, 0u);
-        EXPECT_EQ((range.end - 100) % 67 % 3, 0u);
-      }
-      covered += range.end - range.start;
-    }
-  };
-  text.layoutAndExtractLines(renderer, 0, 80, inspect, false);
-  text.addWord("Cafe\xCC\x81", EpdFontFamily::REGULAR, false, false, 100000);
-  text.layoutAndExtractLines(renderer, 0, 80, inspect);
-  EXPECT_EQ(covered, 6u * 66 + 5);
+TEST(KoreanLineBreaking, ExplicitHyphensBeforeFirstCjkCharacterRemainBreaks) {
+  const auto lines = layout({"ab-cd가-나中"}, false, 300);
+  const std::vector<std::vector<std::string>> expected{{"ab-", "cd가-", "나中"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(KoreanLineBreaking, LatinHyphenRunsKeepTheNonCjkPath) {
+  const auto lines = layout({"ab--cd"}, false, 300);
+  const std::vector<std::vector<std::string>> expected{{"ab--", "cd"}};
+  EXPECT_EQ(wordsOf(lines), expected);
+}
+
+TEST(KoreanLineBreaking, CombiningMarksAndCjkPunctuationStayAttached) {
+  const auto lines = layout({"（中）文\xCC\x81字"}, false, 300);
+  const std::vector<std::vector<std::string>> expected{{"（中）", "文\xCC\x81", "字"}};
+  EXPECT_EQ(wordsOf(lines), expected);
 }

@@ -9,17 +9,23 @@
  * BlockStyle - Block-level styling properties
  */
 struct BlockStyle {
-  bool operator==(const BlockStyle&) const = default;
   // Upper bound (in em) for any single side's horizontal margin or padding.
   // Some EPUBs apply huge em-based insets to chapter-opener classes; without a
   // cap, effectiveWidth collapses to 1-2 words per line and justification dumps
   // the remaining space into a single gap.
   static constexpr float MAX_HORIZONTAL_INSET_EM = 2.0f;
 
-  CssTextAlign alignment = CssTextAlign::Justify;
+  // Zero keeps the reader font. Scale is layout-only Q8 relative to the
+  // user's body size; cached lines retain only the resolved size and height.
+  uint16_t fontScale = 256;
+  uint8_t fontSize = 0;
+  uint16_t lineHeight = 0;
+  int16_t ruledTextOffset = 0;
 
-  // Extra pixels between glyphs during layout and drawing.
-  int8_t characterSpacing = 0;
+  CssTextAlign alignment = CssTextAlign::Justify;
+  // Layout-only source alignment, kept separately from the reader prose override.
+  CssTextAlign publisherAlignment = CssTextAlign::None;
+
   // Spacing (in pixels)
   int16_t marginTop = 0;
   int16_t marginBottom = 0;
@@ -34,17 +40,12 @@ struct BlockStyle {
   bool textAlignDefined = false;   // true if text-align was explicitly set in CSS
   bool isRtl = false;              // true if resolved direction is RTL
   bool directionDefined = false;   // true if direction was explicitly set in CSS/HTML
-
-  // Computed CSS font size relative to the reader's body size. Layout-time only.
-  float fontScale = 1.0f;
-  bool fontScaleDefined = false;
-  // Renderer font for this block's lines; 0 means the section's reader font.
-  int32_t fontId = 0;
-  // Forced page breaks from CSS. Layout-time only; never inherited by children.
   bool pageBreakBefore = false;
   bool pageBreakAfter = false;
-  // Headings: keep the block's last lines on the page with whatever follows. Layout-time only.
-  bool keepWithNext = false;
+  // Set when this block was created by a <br> element. Used by startNewTextBlock to inject
+  // a full line-height gap when the <br> block stays empty (section-break use case).
+  // NOT propagated through getCombinedBlockStyle so it can't leak into sibling blocks.
+  bool fromBrElement = false;
 
   // Combined insets (margin + padding)
   [[nodiscard]] int16_t leftInset() const { return marginLeft + paddingLeft; }
@@ -97,6 +98,9 @@ struct BlockStyle {
         result.textIndent = textIndent;
         result.textIndentDefined = true;
       }
+      if (child.publisherAlignment == CssTextAlign::None) {
+        result.publisherAlignment = publisherAlignment;
+      }
       if (!child.textAlignDefined && textAlignDefined) {
         result.alignment = alignment;
         result.textAlignDefined = true;
@@ -106,20 +110,15 @@ struct BlockStyle {
       result.marginBottom = std::max(child.marginBottom, marginBottom);
       result.paddingTop = static_cast<int16_t>(child.paddingTop + paddingTop);
       result.paddingBottom = static_cast<int16_t>(child.paddingBottom + paddingBottom);
-      // A container's break lands on its first child when they share the empty block.
-      result.pageBreakBefore = child.pageBreakBefore || pageBreakBefore;
     }
+    // fromBrElement is consumed by startNewTextBlock and should not leak through ancestor style merging.
+    result.fromBrElement = false;
 
-    // Direction is not axis-specific. Inherit from parent when child doesn't define it.
+    // Direction is inherited independently of the horizontal/vertical box model.
     if (!child.directionDefined && directionDefined) {
       result.isRtl = isRtl;
       result.directionDefined = true;
     }
-    if (!child.fontScaleDefined && fontScaleDefined) {
-      result.fontScale = fontScale;
-      result.fontScaleDefined = true;
-    }
-
     return result;
   }
 
@@ -149,18 +148,22 @@ struct BlockStyle {
       blockStyle.textIndentDefined = true;
     }
     blockStyle.textAlignDefined = cssStyle.hasTextAlign();
+    if (blockStyle.textAlignDefined) blockStyle.publisherAlignment = cssStyle.textAlign;
     // User setting overrides CSS, unless "Book's Style" alignment setting is selected
     if (paragraphAlignment == CssTextAlign::None) {
       blockStyle.alignment = blockStyle.textAlignDefined ? cssStyle.textAlign : CssTextAlign::Justify;
     } else {
       blockStyle.alignment = paragraphAlignment;
     }
-    blockStyle.pageBreakBefore = cssStyle.hasPageBreakBefore() && cssStyle.pageBreakBefore;
-    blockStyle.pageBreakAfter = cssStyle.hasPageBreakAfter() && cssStyle.pageBreakAfter;
-    // RTL direction from CSS/HTML
     if (cssStyle.hasDirection()) {
-      blockStyle.isRtl = (cssStyle.direction == CssTextDirection::Rtl);
+      blockStyle.isRtl = cssStyle.direction == CssTextDirection::Rtl;
       blockStyle.directionDefined = true;
+    }
+    if (cssStyle.hasPageBreakBefore()) {
+      blockStyle.pageBreakBefore = cssStyle.pageBreakBefore;
+    }
+    if (cssStyle.hasPageBreakAfter()) {
+      blockStyle.pageBreakAfter = cssStyle.pageBreakAfter;
     }
     return blockStyle;
   }

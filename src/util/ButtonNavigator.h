@@ -1,18 +1,19 @@
 #pragma once
 
+#include <array>
 #include <functional>
-#include <initializer_list>
 
 #include "MappedInputManager.h"
 
 class ButtonNavigator final {
   using Callback = std::function<void()>;
-  // Borrowed lists are consumed synchronously and never retained.
-  using Buttons = std::initializer_list<MappedInputManager::Button>;
+  using Buttons = std::array<MappedInputManager::Button, 2>;
 
   const uint16_t continuousStartMs;
   const uint16_t continuousIntervalMs;
+  uint32_t lastPressTime = 0;
   uint32_t lastContinuousNavTime = 0;
+  bool hasRepeated = false;
   static const MappedInputManager* mappedInput;
 
   [[nodiscard]] bool shouldNavigateContinuously() const;
@@ -27,10 +28,11 @@ class ButtonNavigator final {
   void onPrevious(const Callback& callback);
   void onPressAndContinuous(const Buttons& buttons, const Callback& callback);
 
-  static void onNextPress(const Callback& callback);
-  static void onPreviousPress(const Callback& callback);
-  static void onPress(const Buttons& buttons, const Callback& callback);
+  void onNextPress(const Callback& callback);
+  void onPreviousPress(const Callback& callback);
+  void onPress(const Buttons& buttons, const Callback& callback);
 
+  void onNextRelease(const Callback& callback);
   void onPreviousRelease(const Callback& callback);
   void onRelease(const Buttons& buttons, const Callback& callback);
 
@@ -44,14 +46,10 @@ class ButtonNavigator final {
   [[nodiscard]] static int nextPageIndex(int currentIndex, int totalItems, int itemsPerPage);
   [[nodiscard]] static int previousPageIndex(int currentIndex, int totalItems, int itemsPerPage);
 
-  // Navigation uses the logical NavNext / NavPrevious buttons; MappedInputManager::mapButton resolves
-  // them to physical buttons and applies any orientation-based direction swap, so this stays settings-free.
-  [[nodiscard]] static Buttons getNextButtons() {
-    static constexpr Buttons buttons = {MappedInputManager::Button::NavNext};
-    return buttons;
+  [[nodiscard]] static constexpr Buttons getNextButtons() {
+    return {MappedInputManager::Button::Down, MappedInputManager::Button::Right};
   }
-  [[nodiscard]] static Buttons getPreviousButtons() {
-    static constexpr Buttons buttons = {MappedInputManager::Button::NavPrevious};
-    return buttons;
+  [[nodiscard]] static constexpr Buttons getPreviousButtons() {
+    return {MappedInputManager::Button::Up, MappedInputManager::Button::Left};
   }
 };

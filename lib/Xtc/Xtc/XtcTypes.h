@@ -12,8 +12,8 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-#include <string>
 
 namespace xtc {
 
@@ -81,8 +81,7 @@ struct XtgPageHeader {
   //   dataSize = ((width + 7) / 8) * height
   //
   // XTH (2-bit): Two bit planes, column-major (right-to-left), 8 vertical pixels/byte
-  //   Each column is independently padded to a whole byte.
-  //   dataSize = width * ((height + 7) / 8) * 2
+  //   dataSize = ((width * height + 7) / 8) * 2
   //   First plane: Bit1 for all pixels
   //   Second plane: Bit2 for all pixels
   //   pixelValue = (bit1 << 1) | bit2
@@ -99,8 +98,10 @@ struct PageInfo {
   uint8_t padding;   // Alignment padding
 };
 
+constexpr size_t XTC_CHAPTER_NAME_MAX = 80;
+
 struct ChapterInfo {
-  std::string name;
+  char name[XTC_CHAPTER_NAME_MAX + 1];
   uint16_t startPage;
   uint16_t endPage;
 };

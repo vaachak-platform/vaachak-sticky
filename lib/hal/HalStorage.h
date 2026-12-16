@@ -8,16 +8,13 @@
 #include <string>
 #include <vector>
 
-#include "StateFileRevisions.h"
-#include "StorageMutation.h"
-#include "StorageRevision.h"
-
 class HalFile;
 
 enum class UsbDriveState : uint8_t {
   Unsupported,
   WaitingForHost,
   Connected,
+  Accessed,
   Ejected,
   Disconnected,
   IoError,
@@ -25,27 +22,26 @@ enum class UsbDriveState : uint8_t {
 
 class HalStorage {
  public:
+  enum class StartupError : uint8_t {
+    None,
+    CardNotDetected,
+    CardCommunicationFailure,
+    VolumeMountFailed,
+    Unknown,
+  };
+
   HalStorage();
+  ~HalStorage();
   bool begin();
+  StartupError startupError() const;
   bool ready() const;
-  // Boot-local cache stamps; zero means reuse must be disabled. No SD I/O.
-  uint32_t contentRevision() const { return contentRevision_.get(); }
-  uint32_t resourceRevision() const { return resourceRevision_.get(); }
-  uint32_t mediaRevision() const { return mediaRevision_.get(); }
-  // No SD I/O. Zero disables reuse for unsupported paths or an exhausted counter.
-  uint32_t stateFileRevision(const char* path);
-  // Stop the SD card for deep sleep: unmount, stop the SDMMC host, and release
-  // the bus pads (no-op on SPI boards). Call only after all file users have
-  // stopped; open HalFiles become invalid. A deep-sleep wake resets the MCU and
-  // mounts storage again through begin().
-  void prepareForDeepSleep();
-  // USB Drive exclusively owns the SD card while active. Callers must stop
-  // all filesystem work before beginUsbDrive(), then reboot after endUsbDrive().
-  bool beginUsbDrive();
-  bool disconnectUsbDriveHost();
-  void endUsbDrive();
-  UsbDriveState usbDriveState() const;
-  bool usbDriveHostSuspended() const;
+  // Flush and stop the SD backend before deep sleep. Call only after all file
+  // users have stopped; deep-sleep wake mounts the card again through begin().
+  // False preserves the mount so the caller can report failure and retry.
+  bool shutdown();
+  bool syncFilesystem();
+  uint64_t totalBytes() const;
+  uint64_t usedBytes();
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
   // Read the entire file at `path` into a String. Returns empty string on failure.
   String readFile(const char* path);
@@ -55,37 +51,27 @@ class HalStorage {
   bool readFileToStream(const char* path, Print& out, size_t chunkSize = 256);
   // Read up to `bufferSize-1` bytes into `buffer`, null-terminating it. Returns bytes read.
   size_t readFileToBuffer(const char* path, char* buffer, size_t bufferSize, size_t maxBytes = 0);
-  // Read the whole file at `path` into `out`. Fails (without allocating) on
-  // missing, directory, empty, above-`cap`, or short-read files.
   bool readFileToString(const char* moduleName, const std::string& path, size_t cap, std::string& out);
-  // Write a string to `path` on the SD card. Overwrites existing file.
-  // Returns true on success.
+  // SDK-managed saves reserve <path>.tmp and <path>.bak. Recovery can restore
+  // the backup over the current file. Stores that manage their own backups
+  // (e.g. settings.bin.bak) must use their own save and recovery routines.
   bool writeFile(const char* path, const String& content);
   // Ensure a directory exists, creating it if necessary. Returns true on success.
   bool ensureDirectoryExists(const char* path);
+  // Install SdFat timestamp support when an RTC-backed clock is available.
+  void installDateTimeCallback(const uint8_t* utcOffsetQuarterHoursBiased);
+
+  bool beginUsbDrive();
+  bool disconnectUsbDriveHost();
+  bool endUsbDrive();
+  UsbDriveState usbDriveState() const;
+  bool usbDriveHostSuspended() const;
 
   HalFile open(const char* path, const oflag_t oflag = O_RDONLY);
   bool mkdir(const char* path, const bool pFlag = true);
   bool exists(const char* path);
-
-  // Free bytes on the card. Returns false, leaving `out` untouched, when the
-  // volume could not answer -- which is NOT the same as "no space".
-  //
-  // Every app on this fork that writes to the card has written blind, because
-  // nothing above SDCardManager surfaced this. Trivia declined to ship a
-  // 6.21MB download onto the one card holding a live Anki collection for
-  // exactly that reason. Ask before a large write, and treat false as unknown
-  // rather than as room: deriving it from sdTotalBytes() - sdUsedBytes()
-  // reports a FAILED query as an almost-empty card.
-  //
-  // Costs a FAT walk at most once per 20s (SDCardManager caches it); on FAT32
-  // without a valid FSInfo that walk is seconds, so ask once before a write
-  // rather than per chunk.
-  bool freeBytes(uint64_t& out);
   bool remove(const char* path);
   bool rename(const char* oldPath, const char* newPath);
-  // Move a fully written temp file over `path`, replacing any existing file.
-  bool replaceFile(const char* tmpPath, const char* path);
   bool rmdir(const char* path);
 
   bool openFileForRead(const char* moduleName, const char* path, HalFile& file);
@@ -94,26 +80,6 @@ class HalStorage {
   bool openFileForWrite(const char* moduleName, const char* path, HalFile& file);
   bool openFileForWrite(const char* moduleName, const std::string& path, HalFile& file);
   bool openFileForWrite(const char* moduleName, const String& path, HalFile& file);
-  // Open positioned at the end, creating the file if it is not there.
-  // openFileForWrite() carries O_TRUNC, so it cannot be used to add to a file
-  // that already has something in it. Added for the xkcd pack, which grows by
-  // a few records when the device fetches the comics published since the pack
-  // was built; the alternative was copying a 90MB file to add 30KB.
-  bool openFileForAppend(const char* moduleName, const char* path, HalFile& file);
-  // Read-write in place: no O_TRUNC and no append, so a seek followed by a
-  // write actually lands where the seek asked. Needed to patch a header in a
-  // file you are not rewriting -- openFileForWrite would destroy it, and
-  // openFileForAppend sends every write to the end on hosts where it maps to
-  // O_APPEND, which silently made the header land at EOF.
-  bool openFileForUpdate(const char* moduleName, const char* path, HalFile& file);
-  // Exact disposable cache paths; ordinary callers retain resource invalidation.
-  bool removeDerivedCache(const char* path);
-  bool renameDerivedCache(const char* from, const char* to);
-  bool replaceDerivedCache(const char* from, const char* to);
-  bool openDerivedCacheForWrite(const char* moduleName, const char* path, HalFile& file);
-  // Only bytes at/after sourceBytes are derived. An earlier write or truncation
-  // automatically restores normal resource invalidation for the handle.
-  bool openDerivedCoverForUpdate(const char* moduleName, const char* path, size_t sourceBytes, HalFile& file);
   bool removeDir(const char* path);
 
   static HalStorage& getInstance() { return instance; }
@@ -121,25 +87,16 @@ class HalStorage {
   class StorageLock;  // private class, used internally
 
  private:
-  friend class HalFile;
+#if FREEINK_CAP_USB_MSC
+  class UsbDriveContext;
+#endif
   static HalStorage instance;
-  StorageRevision contentRevision_;
-  StorageRevision resourceRevision_;
-  StorageRevision mediaRevision_;
-  StateFileRevisions stateFiles;
-  void invalidateContent(StorageMutation mutation = StorageMutation::Resources, StorageStateKey state = {}) {
-    contentRevision_.bump();
-    if (mutation == StorageMutation::Resources) resourceRevision_.bump();
-    if (mutation == StorageMutation::ReadingState) stateFiles.revision(state, true);
-  }
-  void invalidateMedia() {
-    mediaRevision_.bump();
-    invalidateContent();
-  }
 
   bool initialized = false;
-  bool openDerived(const char* moduleName, const char* path, oflag_t flags, size_t sourceBytes, HalFile& file);
   SemaphoreHandle_t storageMutex = nullptr;
+#if FREEINK_CAP_USB_MSC
+  std::unique_ptr<UsbDriveContext> usbDriveContext;
+#endif
 };
 
 #define Storage HalStorage::getInstance()
@@ -147,8 +104,21 @@ class HalStorage {
 class HalFile : public Print {
   friend class HalStorage;
   class Impl;
-  std::unique_ptr<Impl> impl;
-  explicit HalFile(std::unique_ptr<Impl> impl);
+  struct ImplDeleter {
+    void operator()(Impl* impl) const;
+  };
+  using ImplPtr = std::unique_ptr<Impl, ImplDeleter>;
+
+  ImplPtr impl;
+  // Invalid handles otherwise represent both ordinary EOF/open failure and a
+  // wrapper-allocation failure. Registry scans need to distinguish them.
+  bool allocationFailed_ = false;
+  // SdFat returns an invalid child for both clean end-of-directory and a
+  // failed directory read. Preserve which case ended the latest iteration.
+  bool iterationFailed_ = false;
+
+  explicit HalFile(ImplPtr impl);
+  static void* allocateImplStorage();
 
  public:
   HalFile();
@@ -158,37 +128,54 @@ class HalFile : public Print {
   HalFile(const HalFile&) = delete;
   HalFile& operator=(const HalFile&) = delete;
 
-  void flush();  // no-op on a never-assigned handle
+  void flush();
   size_t getName(char* name, size_t len);
   size_t size();
   size_t fileSize();
   uint64_t fileSize64();
+  // Packed FAT date/time (date << 16 | time), or 0 when unavailable.
+  // Creation time orders the Library's Date Added sort; modification time
+  // detects EPUB content changes for metadata cache reuse.
+  uint32_t creationTime();
   uint32_t modificationTime();
   bool seek(size_t pos);
   bool seek64(uint64_t pos);
   bool seekCur(int64_t offset);
   bool seekSet(size_t offset);
-  bool truncate(uint64_t length);
   int available() const;
   size_t position() const;
+  // Reopen the same directory at this offset without retracing its FAT chain.
+  struct DirectoryPosition {
+    uint64_t offset = 0;
+    uint32_t cluster = 0;
+    uint32_t firstCluster = 0;
+  };
+  DirectoryPosition directoryPosition() const;
+  bool seekDirectoryPosition(const DirectoryPosition& position);
   int read(void* buf, size_t count);
   int read();  // read a single byte
-  size_t write(const uint8_t* buf, size_t count) override;
   size_t write(const void* buf, size_t count);
+  // Print's default bulk writer calls write(uint8_t) once per byte. Preserve
+  // chunked ZIP/file transfers when this handle is passed through Print&.
+  size_t write(const uint8_t* buf, size_t count) override { return write(static_cast<const void*>(buf), count); }
   size_t write(uint8_t b) override;
+  bool sync();
   bool rename(const char* newPath);
   bool isDirectory() const;
   void rewindDirectory();
-  bool close();  // returns false on a never-assigned handle
+  bool close();
   HalFile openNextFile();
-  // Checked enumeration distinguishes end-of-directory from an SD read failure.
-  HalFile openNextFile(bool& ioError);
-  // Reuse one read-only entry handle across a directory traversal. False is
-  // EOF unless ioError is set; the storage lock is released between entries.
-  bool openNextFile(HalFile& entry, bool& ioError);
+  bool allocationFailed() const { return allocationFailed_; }
+  bool iterationFailed() const { return iterationFailed_; }
   bool isOpen() const;
   operator bool() const;
 };
+
+// Only rename FsFile to HalFile for downstream code. HalStorage.cpp includes
+// SdFat's real FsFile while implementing the wrapper.
+#ifndef HAL_STORAGE_IMPL
+using FsFile = HalFile;
+#endif
 
 // Downstream code must use Storage instead of SdMan
 #ifdef SdMan

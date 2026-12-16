@@ -25,7 +25,6 @@ Usage:
 from __future__ import annotations
 
 import struct
-import hashlib
 import sys
 import os
 import re
@@ -33,7 +32,7 @@ import math
 import argparse
 from collections import namedtuple
 
-from cpfont_version import CPFONT_VERSION, CPFONT_EXTENDED_LIGATURE_VERSION
+from cpfont_version import CPFONT_VERSION
 
 # --- Unicode interval presets ---
 
@@ -41,19 +40,16 @@ INTERVAL_PRESETS = {
     "ascii":       [(0x0020, 0x007E)],
     "latin1":      [(0x0080, 0x00FF)],
     "latin-ext":   [(0x0020, 0x007E), (0x0080, 0x00FF), (0x0100, 0x024F),
-                    (0x02B0, 0x02FF), (0x1E00, 0x1EFF), (0x2000, 0x206F),
+                    (0x02B0, 0x02FF), (0x0300, 0x036F), (0x1E00, 0x1EFF), (0x2000, 0x206F),
                     (0x20A0, 0x20CF), (0x2100, 0x214F), (0x2212, 0x2212),
                     (0xFB00, 0xFB06)],
     "greek":       [(0x0370, 0x03FF), (0x1F00, 0x1FFF)],
     "cyrillic":    [(0x0400, 0x04FF), (0x0500, 0x052F)],
     "hebrew":      [(0x0590, 0x05FF), (0xFB1D, 0xFB4F)],
-    "arabic":      [(0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
-                    (0xFB50, 0xFDF9), (0xFE70, 0xFEFF)],
     "georgian":    [(0x10A0, 0x10FF), (0x2D00, 0x2D2F)],
     "armenian":    [(0x0530, 0x058F)],
     "ethiopic":    [(0x1200, 0x137F), (0x1380, 0x139F), (0x2D80, 0x2DDF)],
     "vietnamese":  [(0x01A0, 0x01B0), (0x1EA0, 0x1EF9)],
-    "ipa-chars":   [(0x0250, 0x02AF), (0x02B0, 0x02FF)],
     "punctuation": [(0x2000, 0x206F)],
     "cjk":         [(0x3000, 0x303F), (0x3040, 0x309F), (0x30A0, 0x30FF),
                     (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0xFF00, 0xFFEF)],
@@ -83,6 +79,29 @@ INTERVAL_PRESETS = {
                     (0x2070, 0x209F), (0x2190, 0x21FF), (0x2200, 0x22FF),
                     (0xFB00, 0xFB06)],
 }
+
+# Keep common non-rendering controls/format marks present but invisible when a
+# requested interval includes them. Some source fonts expose cmap entries for
+# these, often with blank glyphs; generating our own zero-width glyph keeps the
+# output consistent and avoids showing U+FFFD for text cleanup artifacts.
+SYNTHETIC_BLANK_CODEPOINT_RANGES = (
+    (0x0000, 0x001F),  # C0 controls
+    (0x007F, 0x009F),  # DEL + C1 controls / mis-decoded Windows-1252 bytes
+    (0x00AD, 0x00AD),  # soft hyphen
+    (0x034F, 0x034F),  # combining grapheme joiner
+    (0x061C, 0x061C),  # Arabic letter mark
+    (0x180B, 0x180F),  # Mongolian variation selectors / separator
+    (0x200B, 0x200F),  # zero-width and bidi marks
+    (0x202A, 0x202E),  # bidi embedding/override marks
+    (0x2060, 0x2064),  # word joiner / invisible operators
+    (0x2066, 0x206F),  # bidi isolates / invisible controls
+    (0xFE00, 0xFE0F),  # variation selectors
+    (0xFEFF, 0xFEFF),  # zero-width no-break space / BOM
+)
+
+
+def is_synthetic_blank_codepoint(code_point: int) -> bool:
+    return any(start <= code_point <= end for start, end in SYNTHETIC_BLANK_CODEPOINT_RANGES)
 
 # Regex for parsing unnamed hex range intervals: (0xSTART-0xEND)
 _HEX_RANGE_PATTERN = re.compile(r'^\(0x([0-9a-fA-F]+)-0x([0-9a-fA-F]+)\)$')
@@ -298,7 +317,7 @@ def _extract_pairpos_subtable(subtable, glyph_to_cp, raw_kern):
                         raw_kern[key] = raw_kern.get(key, 0) + xa
 
 
-def extract_kerning_fonttools(font_path, codepoints, ppem, pnum_subs=None):
+def extract_kerning_fonttools(font_path, codepoints, ppem):
     """Extract kerning pairs from a font file using fonttools.
 
     Returns dict of {(leftCp, rightCp): pixel_adjust} for the given
@@ -316,8 +335,6 @@ def extract_kerning_fonttools(font_path, codepoints, ppem, pnum_subs=None):
     glyph_to_cps = {}
     for cp in codepoints:
         gname = cmap.get(cp)
-        if gname and pnum_subs:
-            gname = pnum_subs.get(gname, gname)
         if gname:
             glyph_to_cps.setdefault(gname, []).append(cp)
     # Flat dict for membership checks and subtable extraction (uses keys only)
@@ -571,44 +588,39 @@ def extract_ligatures_fonttools(font_path, codepoints):
     return pairs
 
 
-def extract_pnum_subs(font_path):
-    """Extract pnum (proportional figures) GSUB substitutions.
+def code_point_in_intervals(code_point, intervals):
+    """Return whether a code point is allowed for a fallback face."""
+    return any(start <= code_point <= end for start, end in intervals)
 
-    Parses the font's GSUB table for the 'pnum' feature, which replaces
-    tabular-width figure glyphs with proportional-width alternates.
-    Returns {original_glyph_name: substitute_glyph_name} or empty dict.
-    """
-    from fontTools.ttLib import TTFont
-    font = TTFont(font_path)
-    subs = {}
-    if 'GSUB' not in font:
-        font.close()
-        return subs
-    gsub = font['GSUB'].table
-    pnum_indices = set()
-    if gsub.FeatureList:
-        for fr in gsub.FeatureList.FeatureRecord:
-            if fr.FeatureTag == 'pnum':
-                pnum_indices.update(fr.Feature.LookupListIndex)
-    for li in pnum_indices:
-        lookup = gsub.LookupList.Lookup[li]
-        for st in lookup.SubTable:
-            actual = st
-            if lookup.LookupType == 7 and hasattr(st, 'ExtSubTable'):
-                actual = st.ExtSubTable
-            if hasattr(actual, 'mapping'):
-                subs.update(actual.mapping)
-    font.close()
-    return subs
+
+def parse_fallback_range_spec(spec):
+    """Parse ``0xSTART-0xEND;0xSTART-0xEND`` fallback ranges."""
+    if not spec:
+        return None
+
+    ranges = []
+    for range_spec in spec.split(";"):
+        parsed = parse_hex_range(f"({range_spec})")
+        if parsed is None:
+            raise ValueError(
+                f"invalid fallback range '{range_spec}'; expected 0xSTART-0xEND"
+            )
+        ranges.append(parsed)
+    return ranges
 
 
 def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=False,
-                         fallback_fontfile=None, proportional_numerals=False):
+                         fallback_fontfiles=None, fallback_include_intervals=None,
+                         fallback_fontfile=None, darken_aa=False):
     """Rasterize all glyphs for one font style. Returns StyleRasterData."""
     import freetype
 
     style_names = {0: "regular", 1: "bold", 2: "italic", 3: "bolditalic"}
     style_label = style_names.get(style_id, str(style_id))
+
+    # Matches the built-in reader fonts in fontconvert.py so SD-card fonts land
+    # on the same 4-level shades for a given coverage value.
+    aa_thresholds = (3, 6, 10) if darken_aa else (4, 8, 12)
 
     face = freetype.Face(fontfile)
     # Set font size at 150 DPI (matching fontconvert.py) BEFORE any glyph load.
@@ -617,31 +629,39 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
     # Invalid_Size_Handle on some fonts.
     face.set_char_size(size << 6, size << 6, 150, 150)
     ligature_glyph_indices = extract_ligature_glyph_indices_fonttools(fontfile)
-    pnum_subs = extract_pnum_subs(fontfile) if proportional_numerals else {}
-    pnum_indices = {}
-    if pnum_subs:
-        from fontTools.ttLib import TTFont
-        with TTFont(fontfile) as source:
-            order = {name: i for i, name in enumerate(source.getGlyphOrder())}
-            pnum_indices = {cp: order[pnum_subs[name]] for cp, name in source.getBestCmap().items()
-                            if name in pnum_subs and pnum_subs[name] in order}
-    fallback_face = None
-    if fallback_fontfile:
-        fallback_face = freetype.Face(fallback_fontfile)
+    # ``fallback_fontfile`` is retained as a compatibility alias for callers
+    # that used the original single-fallback API. New callers should pass an
+    # ordered list through ``fallback_fontfiles``.
+    if fallback_fontfiles is None and fallback_fontfile:
+        fallback_fontfiles = [fallback_fontfile]
+    elif isinstance(fallback_fontfiles, (str, os.PathLike)):
+        fallback_fontfiles = [fallback_fontfiles]
+    fallback_fontfiles = fallback_fontfiles or []
+    fallback_include_intervals = fallback_include_intervals or [None] * len(fallback_fontfiles)
+    if len(fallback_include_intervals) != len(fallback_fontfiles):
+        raise ValueError("fallback font and fallback range counts must match")
+
+    fallback_faces = []
+    for fallback_path in fallback_fontfiles:
+        fallback_face = freetype.Face(fallback_path)
         fallback_face.set_char_size(size << 6, size << 6, 150, 150)
+        fallback_faces.append(fallback_face)
 
     load_flags = freetype.FT_LOAD_RENDER
     if force_autohint:
         load_flags |= freetype.FT_LOAD_FORCE_AUTOHINT
 
     def load_glyph(code_point):
-        glyph_index = pnum_indices.get(code_point, face.get_char_index(code_point))
+        glyph_index = face.get_char_index(code_point)
         if glyph_index == 0:
             glyph_index = ligature_glyph_indices.get(code_point, 0)
         if glyph_index > 0:
             face.load_glyph(glyph_index, load_flags)
             return face
-        if fallback_face:
+        for fallback_face, allowed_intervals in zip(
+                fallback_faces, fallback_include_intervals):
+            if allowed_intervals and not code_point_in_intervals(code_point, allowed_intervals):
+                continue
             fallback_glyph_index = fallback_face.get_char_index(code_point)
             if fallback_glyph_index > 0:
                 fallback_face.load_glyph(fallback_glyph_index, load_flags)
@@ -658,8 +678,15 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
         start = i_start
         for code_point in range(i_start, i_end + 1):
             has_primary = face.get_char_index(code_point) != 0 or code_point in ligature_glyph_indices
-            has_fallback = fallback_face and fallback_face.get_char_index(code_point) != 0
-            if not has_primary and not has_fallback:
+            has_fallback = any(
+                (not allowed_intervals or code_point_in_intervals(code_point, allowed_intervals))
+                and fallback_face.get_char_index(code_point) != 0
+                for fallback_face, allowed_intervals in zip(
+                    fallback_faces, fallback_include_intervals
+                )
+            )
+            has_synthetic_blank = is_synthetic_blank_codepoint(code_point)
+            if not has_primary and not has_fallback and not has_synthetic_blank:
                 if start < code_point:
                     validated_intervals.append((start, code_point - 1))
                 start = code_point + 1
@@ -676,6 +703,11 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
 
     for i_start, i_end in intervals:
         for code_point in range(i_start, i_end + 1):
+            if is_synthetic_blank_codepoint(code_point):
+                glyph = GlyphProps(0, 0, 0, 0, 0, 0, total_bitmap_size, code_point)
+                all_glyphs.append((glyph, b''))
+                continue
+
             f = load_glyph(code_point)
             if f is None:
                 glyph = GlyphProps(0, 0, 0, 0, 0, 0, total_bitmap_size, code_point)
@@ -714,7 +746,9 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
                     pixels4g.append(px)
                     px = 0
 
-            # Downsample to 2-bit bitmap
+            # Downsample to 2-bit bitmap.
+            # Default: 0-3 white, 4-7 light grey, 8-11 dark grey, 12-15 black.
+            # --darken-aa lowers the cutoffs to push edge pixels one shade darker.
             pixels2b = []
             px = 0
             pitch = (bitmap.width // 2) + (bitmap.width % 2)
@@ -724,11 +758,11 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
                     bm = pixels4g[y * pitch + (x // 2)]
                     bm = (bm >> ((x % 2) * 4)) & 0xF
 
-                    if bm >= 12:
+                    if bm >= aa_thresholds[2]:
                         px += 3
-                    elif bm >= 8:
+                    elif bm >= aa_thresholds[1]:
                         px += 2
-                    elif bm >= 4:
+                    elif bm >= aa_thresholds[0]:
                         px += 1
 
                     if (y * bitmap.width + x) % 4 == 3:
@@ -771,7 +805,7 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
     ppem = size * 150.0 / 72.0
     all_cps = set(g.code_point for g, _ in all_glyphs)
 
-    kern_map = extract_kerning_fonttools(fontfile, all_cps, ppem, pnum_subs)
+    kern_map = extract_kerning_fonttools(fontfile, all_cps, ppem)
     # SMP codepoints (> U+FFFF) cannot be stored in the uint16 kern codepoint
     # field; drop them before class derivation to avoid a downstream
     # struct.error when packing the binary kern tables.
@@ -791,8 +825,10 @@ def rasterize_font_style(fontfile, size, intervals, style_id=0, force_autohint=F
     # extract_ligatures_fonttools (see the codepoints_set filter), so every
     # entry returned here is already 16-bit safe.
     ligature_pairs = extract_ligatures_fonttools(fontfile, all_cps)
-    if len(ligature_pairs) > 4096:
-        raise ValueError(f"{style_label}: {len(ligature_pairs)} ligature pairs exceeds the firmware limit (4096)")
+    if len(ligature_pairs) > 255:
+        print(f"  [{style_label}] WARNING: {len(ligature_pairs)} ligature pairs exceeds uint8_t max (255), truncating",
+              file=sys.stderr)
+        ligature_pairs = ligature_pairs[:255]
     print(f"  [{style_label}] Ligatures: {len(ligature_pairs)} pairs", file=sys.stderr)
 
     return StyleRasterData(
@@ -868,11 +904,13 @@ def style_sections_total_size(sections):
 # --- File writers ---
 
 def generate_cpfont_multistyle(style_fonts, size, intervals, output_path,
-                               force_autohint=False, fallback_style_fonts=None, proportional_numerals=False):
-    """Generate a multi-style .cpfont (v5 when ligatures exceed the v4 count).
+                               force_autohint=False, fallback_style_fonts=None,
+                               fallback_style_intervals=None, darken_aa=False):
+    """Generate a multi-style v4 .cpfont file.
 
     style_fonts: dict of {style_id: fontfile_path} e.g. {0: "Regular.ttf", 2: "Italic.ttf"}
-    fallback_style_fonts: optional dict of {style_id: fallback_fontfile_path}
+    fallback_style_fonts: optional dict of {style_id: [fallback_fontfile_path]}
+    fallback_style_intervals: optional dict of {style_id: [allowed ranges]}
     """
     MAGIC = b"CPFONT\x00\x00"
     HEADER_SIZE = 32
@@ -883,14 +921,18 @@ def generate_cpfont_multistyle(style_fonts, size, intervals, output_path,
     # Rasterize each style
     raster_data = {}  # style_id -> StyleRasterData
     fallback_style_fonts = fallback_style_fonts or {}
+    fallback_style_intervals = fallback_style_intervals or {}
     for style_id in sorted(style_fonts.keys()):
         fontfile = style_fonts[style_id]
-        fallback_fontfile = fallback_style_fonts.get(style_id)
+        fallback_fontfiles = fallback_style_fonts.get(style_id, [])
+        fallback_include_intervals = fallback_style_intervals.get(style_id, [])
         print(f"  Rasterizing style {style_id}...", file=sys.stderr)
         raster_data[style_id] = rasterize_font_style(
             fontfile, size, intervals, style_id=style_id,
             force_autohint=force_autohint,
-            fallback_fontfile=fallback_fontfile, proportional_numerals=proportional_numerals)
+            fallback_fontfiles=fallback_fontfiles,
+            fallback_include_intervals=fallback_include_intervals,
+            darken_aa=darken_aa)
 
     # Pack binary sections for each style
     packed_sections = {}  # style_id -> tuple of section bytearrays
@@ -907,22 +949,15 @@ def generate_cpfont_multistyle(style_fonts, size, intervals, output_path,
         current_offset += style_sections_total_size(packed_sections[style_id])
 
     # Build global header
-    # Shared header: magic(8) + version(2) + flags(2) + styleCount(1) + fingerprint(19).
-    # The header fingerprint changes even when only glyph metrics change.
-    digest = hashlib.sha256()
-    for style_id in sorted(packed_sections):
-        for section in packed_sections[style_id]:
-            digest.update(section)
-    version = (CPFONT_EXTENDED_LIGATURE_VERSION if any(len(sd.ligature_pairs) > 255 for sd in raster_data.values())
-               else CPFONT_VERSION)
-    header = struct.pack("<8sHHB19s", MAGIC, version, flags, style_count, digest.digest()[:19])
+    # V4 header: magic(8) + version(2) + flags(2) + styleCount(1) + reserved(19) = 32
+    header = struct.pack("<8sHHB19s", MAGIC, CPFONT_VERSION, flags, style_count, bytes(19))
     assert len(header) == HEADER_SIZE
 
     # Build style TOC entries
     # Each entry: styleId(1) + pad(3) + intervalCount(4) + glyphCount(4) +
     #   advanceY(1) + ascender(2) + descender(2) + kernL(2) + kernR(2) +
-    #   kernLCls(1) + kernRCls(1) + v4LigCount(1) + dataOffset(4) + v5LigCount(2) + reserved(2) = 32
-    STYLE_TOC_FORMAT = "<B3xIIBhhHHBBBIH2x"
+    #   kernLCls(1) + kernRCls(1) + ligCount(1) + dataOffset(4) + reserved(4) = 32
+    STYLE_TOC_FORMAT = "<B3xIIBhhHHBBBI4x"
     assert struct.calcsize(STYLE_TOC_FORMAT) == STYLE_TOC_ENTRY_SIZE
 
     toc_data = bytearray()
@@ -940,9 +975,8 @@ def generate_cpfont_multistyle(style_fonts, size, intervals, output_path,
                                 sd.advanceY, sd.ascender, sd.descender,
                                 len(sd.kern_left_classes), len(sd.kern_right_classes),
                                 sd.kern_left_class_count, sd.kern_right_class_count,
-                                len(sd.ligature_pairs) if version == CPFONT_VERSION else 0,
-                                style_offsets[style_id],
-                                len(sd.ligature_pairs) if version == CPFONT_EXTENDED_LIGATURE_VERSION else 0)
+                                len(sd.ligature_pairs),
+                                style_offsets[style_id])
 
     # Write output
     os.makedirs(os.path.dirname(output_path) if os.path.dirname(output_path) else ".", exist_ok=True)
@@ -956,7 +990,7 @@ def generate_cpfont_multistyle(style_fonts, size, intervals, output_path,
         total_file_size = f.tell()
 
     # Print summary
-    print(f"  Output: {output_path} (v{version}, {style_count} styles)", file=sys.stderr)
+    print(f"  Output: {output_path} (v4, {style_count} styles)", file=sys.stderr)
     print(f"    Header+TOC: {HEADER_SIZE + len(toc_data)} bytes", file=sys.stderr)
     for style_id in sorted(raster_data.keys()):
         sd = raster_data[style_id]
@@ -991,9 +1025,10 @@ def main():
                         help="Font style for single-style mode (default: regular).")
     parser.add_argument("--name", dest="name",
                         help="Font family name for output filenames (default: derived from font filename).")
-    parser.add_argument("--pnum", action="store_true", help="Use proportional numeral glyphs.")
     parser.add_argument("--force-autohint", dest="force_autohint", action="store_true",
                         help="Force FreeType auto-hinter instead of native font hinting.")
+    parser.add_argument("--darken-aa", dest="darken_aa", action="store_true",
+                        help="Use darker 2-bit anti-aliasing thresholds, matching the built-in reader fonts.")
     parser.add_argument("-o", "--output", dest="output",
                         help="Output file path (for single-size mode).")
     parser.add_argument("--output-dir", dest="output_dir",
@@ -1010,14 +1045,22 @@ def main():
                         help="Font file for italic style.")
     parser.add_argument("--bolditalic", dest="font_bolditalic",
                         help="Font file for bold-italic style.")
-    parser.add_argument("--fallback-regular", dest="fallback_regular",
-                        help="Fallback font file for regular style.")
-    parser.add_argument("--fallback-bold", dest="fallback_bold",
-                        help="Fallback font file for bold style.")
-    parser.add_argument("--fallback-italic", dest="fallback_italic",
-                        help="Fallback font file for italic style.")
-    parser.add_argument("--fallback-bolditalic", dest="fallback_bolditalic",
-                        help="Fallback font file for bold-italic style.")
+    parser.add_argument("--fallback-regular", dest="fallback_regular", action="append",
+                        help="Fallback font file for regular style (repeat for a fallback stack).")
+    parser.add_argument("--fallback-bold", dest="fallback_bold", action="append",
+                        help="Fallback font file for bold style (repeat for a fallback stack).")
+    parser.add_argument("--fallback-italic", dest="fallback_italic", action="append",
+                        help="Fallback font file for italic style (repeat for a fallback stack).")
+    parser.add_argument("--fallback-bolditalic", dest="fallback_bolditalic", action="append",
+                        help="Fallback font file for bold-italic style (repeat for a fallback stack).")
+    parser.add_argument("--fallback-regular-ranges", dest="fallback_regular_ranges", action="append",
+                        help="Allowed ranges for each regular fallback, as 0xSTART-0xEND;... .")
+    parser.add_argument("--fallback-bold-ranges", dest="fallback_bold_ranges", action="append",
+                        help="Allowed ranges for each bold fallback, as 0xSTART-0xEND;... .")
+    parser.add_argument("--fallback-italic-ranges", dest="fallback_italic_ranges", action="append",
+                        help="Allowed ranges for each italic fallback, as 0xSTART-0xEND;... .")
+    parser.add_argument("--fallback-bolditalic-ranges", dest="fallback_bolditalic_ranges", action="append",
+                        help="Allowed ranges for each bold-italic fallback, as 0xSTART-0xEND;... .")
 
     args = parser.parse_args()
 
@@ -1040,14 +1083,30 @@ def main():
         style_fonts[3] = args.font_bolditalic
 
     fallback_style_fonts = {}
-    if args.fallback_regular:
-        fallback_style_fonts[0] = args.fallback_regular
-    if args.fallback_bold:
-        fallback_style_fonts[1] = args.fallback_bold
-    if args.fallback_italic:
-        fallback_style_fonts[2] = args.fallback_italic
-    if args.fallback_bolditalic:
-        fallback_style_fonts[3] = args.fallback_bolditalic
+    fallback_style_intervals = {}
+    fallback_args = (
+        (0, args.fallback_regular, args.fallback_regular_ranges),
+        (1, args.fallback_bold, args.fallback_bold_ranges),
+        (2, args.fallback_italic, args.fallback_italic_ranges),
+        (3, args.fallback_bolditalic, args.fallback_bolditalic_ranges),
+    )
+    for style_id, fallback_paths, fallback_ranges in fallback_args:
+        if fallback_paths:
+            fallback_style_fonts[style_id] = fallback_paths
+            if fallback_ranges:
+                if len(fallback_ranges) != len(fallback_paths):
+                    parser.error(
+                        f"fallback font/range count mismatch for style {style_id}: "
+                        f"{len(fallback_paths)} fonts, {len(fallback_ranges)} range specs"
+                    )
+                try:
+                    fallback_style_intervals[style_id] = [
+                        parse_fallback_range_spec(spec) for spec in fallback_ranges
+                    ]
+                except ValueError as error:
+                    parser.error(str(error))
+            else:
+                fallback_style_intervals[style_id] = [None] * len(fallback_paths)
 
     is_multistyle = len(style_fonts) > 0
     fontfile = args.fontfile
@@ -1117,7 +1176,9 @@ def main():
         total_size += generate_cpfont_multistyle(
             style_fonts, sz, intervals, output_path,
             force_autohint=args.force_autohint,
-            fallback_style_fonts=fallback_style_fonts, proportional_numerals=args.pnum)
+            fallback_style_fonts=fallback_style_fonts,
+            fallback_style_intervals=fallback_style_intervals,
+            darken_aa=args.darken_aa)
     print(f"\nTotal: {len(sizes)} files, {total_size / 1024 / 1024:.2f} MB", file=sys.stderr)
 
 

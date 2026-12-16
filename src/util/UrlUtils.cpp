@@ -1,7 +1,10 @@
 #include "UrlUtils.h"
 
+#include <strings.h>
+
+#include <cctype>
 #include <cstdio>
-#include <string_view>
+#include <cstring>
 
 namespace UrlUtils {
 namespace {
@@ -25,6 +28,8 @@ bool shouldEncode(const unsigned char c) {
   }
 }
 }  // namespace
+
+bool isHttpsUrl(const std::string& url) { return url.rfind("https://", 0) == 0; }
 
 std::string ensureProtocol(const std::string& url) {
   if (url.find("://") == std::string::npos) {
@@ -92,56 +97,85 @@ std::string buildUrl(const std::string& serverUrl, const std::string& path) {
   return encodeUnsafeUrlChars(base + "/" + path);
 }
 
-std::string resolveReference(const std::string& documentUrl, const std::string& reference) {
-  if (reference.find("://") != std::string::npos) return encodeUnsafeUrlChars(reference);
-  const std::string base = ensureProtocol(documentUrl);
-  const size_t scheme = base.find("://");
-  if (reference.starts_with("//")) return encodeUnsafeUrlChars(base.substr(0, scheme + 1) + reference);
-  const size_t authorityEnd = base.find_first_of("/?#", scheme + 3);
-  const std::string origin = base.substr(0, authorityEnd);
+std::string resolveReference(const std::string& baseUrl, const std::string& reference) {
+  const size_t scheme = reference.find("://");
+  if (scheme != std::string::npos && scheme < reference.find_first_of("/?#")) return encodeUnsafeUrlChars(reference);
+  const std::string base = ensureProtocol(baseUrl);
+  const std::string cleanBase = base.substr(0, base.find_first_of("?#"));
+  const std::string origin = extractHost(cleanBase);
+  if (reference.rfind("//", 0) == 0) return encodeUnsafeUrlChars(base.substr(0, base.find(':') + 1) + reference);
   const std::string withoutFragment = base.substr(0, base.find('#'));
-  if (reference.empty() || reference[0] == '#') return encodeUnsafeUrlChars(withoutFragment + reference);
-  const size_t basePathEnd = base.find_first_of("?#", scheme + 3);
-  const std::string basePath = authorityEnd == std::string::npos || base[authorityEnd] != '/'
-                                   ? "/"
-                                   : base.substr(authorityEnd, basePathEnd - authorityEnd);
-  if (reference[0] == '?') return encodeUnsafeUrlChars(origin + basePath + reference);
-  const size_t pathEnd = reference.find_first_of("?#");
-  std::string merged = reference.substr(0, pathEnd);
-  if (merged[0] != '/') merged.insert(0, basePath.substr(0, basePath.rfind('/') + 1));
+  if (reference.empty()) return encodeUnsafeUrlChars(withoutFragment);
+  if (reference[0] == '#') return encodeUnsafeUrlChars(withoutFragment + reference);
+  if (reference[0] == '?') return encodeUnsafeUrlChars(cleanBase + reference);
+
+  const size_t suffix = reference.find_first_of("?#");
+  std::string path = reference.substr(0, suffix);
+  if (path[0] != '/') {
+    const std::string basePath = cleanBase.substr(origin.size());
+    const size_t slash = basePath.rfind('/');
+    path = (slash == std::string::npos ? "/" : basePath.substr(0, slash + 1)) + path;
+  }
+
+  // RFC 3986 dot-segment removal, retaining meaningful duplicate slashes.
   std::string normalized;
-  normalized.reserve(merged.size());
-  std::string_view remaining = merged;
-  while (!remaining.empty()) {
-    if (remaining.starts_with("../")) {
-      remaining.remove_prefix(3);
-    } else if (remaining.starts_with("./")) {
-      remaining.remove_prefix(2);
-    } else if (remaining.starts_with("/./") || remaining == "/.") {
-      remaining = remaining == "/." ? "/" : remaining.substr(2);
-    } else if (remaining.starts_with("/../") || remaining == "/..") {
-      remaining = remaining == "/.." ? "/" : remaining.substr(3);
-      const size_t slash = normalized.rfind('/');
-      normalized.resize(slash == std::string::npos ? 0 : slash);
-    } else if (remaining == "." || remaining == "..") {
-      remaining = {};
+  normalized.reserve(path.size());
+  size_t pos = 0;
+  const auto removeLast = [&]() {
+    const size_t slash = normalized.rfind('/');
+    normalized.resize(slash == std::string::npos ? 0 : slash);
+  };
+  while (pos < path.size()) {
+    if (path.compare(pos, 3, "/./") == 0) {
+      pos += 2;
+    } else if (path.compare(pos, 4, "/../") == 0) {
+      pos += 3;
+      removeLast();
+    } else if (path.compare(pos, std::string::npos, "/.") == 0) {
+      normalized += '/';
+      break;
+    } else if (path.compare(pos, std::string::npos, "/..") == 0) {
+      removeLast();
+      normalized += '/';
+      break;
     } else {
-      const size_t slash = remaining.find('/', remaining[0] == '/' ? 1 : 0);
-      const size_t count = slash == std::string_view::npos ? remaining.size() : slash;
-      normalized.append(remaining.data(), count);
-      remaining.remove_prefix(count);
+      const size_t next = path.find('/', pos + 1);
+      normalized.append(path, pos, next == std::string::npos ? next : next - pos);
+      if (next == std::string::npos) break;
+      pos = next;
     }
   }
-  return encodeUnsafeUrlChars(origin + normalized + (pathEnd == std::string::npos ? "" : reference.substr(pathEnd)));
+  return encodeUnsafeUrlChars(origin + normalized + (suffix == std::string::npos ? "" : reference.substr(suffix)));
 }
 
-bool resolveServerPath(std::string& path, const std::string& requestUrl) {
-  if (path.empty() || path[0] != '/' || (path.size() > 1 && path[1] == '/')) return false;
-  const size_t scheme = requestUrl.find("://");
-  if (scheme == std::string::npos) return false;
-  const size_t hostEnd = requestUrl.find_first_of("/?#", scheme + 3);
-  path.insert(0, requestUrl, 0, hostEnd == std::string::npos ? requestUrl.size() : hostEnd);
-  return true;
+bool isForeignHost(const char* hostHeader) {
+  if (hostHeader == nullptr) return false;  // a String whose allocation failed
+  const size_t len = strcspn(hostHeader, ":");
+  if (len == 0 || hostHeader[0] == '[') return false;  // no host, or an IPv6 literal
+  constexpr char LOCAL_SUFFIX[] = ".local";
+  constexpr size_t SUFFIX_LEN = sizeof(LOCAL_SUFFIX) - 1;
+  if (len >= SUFFIX_LEN && strncasecmp(hostHeader + len - SUFFIX_LEN, LOCAL_SUFFIX, SUFFIX_LEN) == 0) return false;
+  bool hasDot = false;
+  bool allDigits = true;
+  for (size_t i = 0; i < len; i++) {
+    const char c = hostHeader[i];
+    if (c == '.') {
+      hasDot = true;
+    } else if (!isdigit(static_cast<unsigned char>(c))) {
+      allDigits = false;
+    }
+  }
+  return hasDot && !allDigits;
 }
 
 }  // namespace UrlUtils
+
+std::string UrlUtils::forLog(const std::string& url) {
+  std::string safe = url.substr(0, url.find_first_of("?#"));
+  const auto scheme = safe.find("://");
+  const auto start = scheme == std::string::npos ? 0 : scheme + 3;
+  const auto end = safe.find('/', start);
+  const auto at = safe.rfind('@', end == std::string::npos ? safe.size() : end);
+  if (at != std::string::npos && at >= start) safe.erase(start, at - start + 1);
+  return safe;
+}

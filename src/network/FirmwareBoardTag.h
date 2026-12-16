@@ -3,58 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 
-// Board-identity tag embedded in every CrossPoint image, plus a streaming
+// Board-identity tag embedded in every CrossInk image, plus a streaming
 // scanner the firmware update paths use to reject an image built for a
-// different board before it can boot and drive another device's pins. All the
-// S3 boards (sticky, x4pro, papermono, ...) share a chip_id, so the existing
-// esp_image_header chip check cannot tell them apart.
+// different board before it can boot and drive another device's pins. Sticky
+// and X4 Pro both use ESP32-S3, so the ESP image chip ID cannot distinguish
+// them.
 //
-// The tag is "CROSSPOINT-BOARD-V1:<board>;" stored once in .rodata — the
-// scanner's needle references the same array, so a CrossPoint image contains
-// exactly one occurrence. Images without a tag (other projects, forks, older
-// releases) are allowed: the guard only rejects a tag naming a DIFFERENT
-// board.
-
-// The board name derives from the FREEINK_DEVICE_* build flags so every env
-// (and any fork built from this source) is tagged automatically. The combined
-// X3/X4 ESP32-C3 binary is one compatibility class, tagged "x4". Names match
-// the release asset suffixes (firmware-<name>.bin; see below for x4pro).
-#if FREEINK_DEVICE_X4PRO
-#define CROSSPOINT_BOARD_NAME "x4pro"
-#elif FREEINK_DEVICE_X4CLASSIC
-#define CROSSPOINT_BOARD_NAME "x4c"
-#elif FREEINK_DEVICE_METALIO_EINK4
-#define CROSSPOINT_BOARD_NAME "metalio_eink4"
-#elif FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
-#define CROSSPOINT_BOARD_NAME "x4"
-#elif FREEINK_DEVICE_PAPERMONO
-#define CROSSPOINT_BOARD_NAME "papermono"
-#elif FREEINK_DEVICE_STICKY
-#define CROSSPOINT_BOARD_NAME "sticky"
-#elif FREEINK_DEVICE_M5PAPER
-#define CROSSPOINT_BOARD_NAME "m5paper"
-#elif FREEINK_DEVICE_EEGO_A4
-#define CROSSPOINT_BOARD_NAME "eego_a4"
-#elif FREEINK_DEVICE_MURPHY_M4
-#define CROSSPOINT_BOARD_NAME "murphy_m4"
-#elif FREEINK_DEVICE_LILYGO
-#define CROSSPOINT_BOARD_NAME "lilygo"
-#elif FREEINK_DEVICE_M5
-#define CROSSPOINT_BOARD_NAME "m5"
-#elif FREEINK_DEVICE_MURPHY
-#define CROSSPOINT_BOARD_NAME "murphy"
-#elif FREEINK_DEVICE_DELINK
-#define CROSSPOINT_BOARD_NAME "delink"
-#else
-#error "FirmwareBoardTag: no FREEINK_DEVICE_* flag set; cannot derive board name"
-#endif
-
-// Stable application-only alias uploaded with each CrossNext X4 Pro release.
-#if FREEINK_DEVICE_X4PRO
-#define CROSSPOINT_RELEASE_ASSET "CrossNext-X4PRO-OTA.bin"
-#else
-#define CROSSPOINT_RELEASE_ASSET "firmware-" CROSSPOINT_BOARD_NAME ".bin"
-#endif
+// The tag is "CROSSPOINT-BOARD-V1:<board>;" stored once in .rodata. Keep the
+// established marker for compatibility with the upstream scanner. Images
+// without a tag (older releases, forks, or other projects) remain valid; only
+// a present tag naming a different board is rejected.
 
 namespace board_tag {
 

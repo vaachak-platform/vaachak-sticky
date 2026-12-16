@@ -2,7 +2,9 @@
 
 #include <Arduino.h>
 #include <InputManager.h>
-#include <freertos/semphr.h>
+
+#include "AppCapabilities.h"
+#include "ButtonInputBuffer.h"
 
 // Display SPI pins (custom pins for XteinkX4, not hardware SPI defaults)
 #define EPD_SCLK 8   // SPI Clock
@@ -18,45 +20,53 @@
 
 #define UART0_RXD 20  // Used for USB connection detection
 
-// Xteink X3 Hardware
-#define X3_I2C_SDA 20
-#define X3_I2C_SCL 0
-#define X3_I2C_FREQ 400000
-
-// TI BQ27220 Fuel gauge I2C
-#define I2C_ADDR_BQ27220 0x55  // Fuel gauge I2C address
-#define BQ27220_SOC_REG 0x2C   // StateOfCharge() command code (%)
-#define BQ27220_CUR_REG 0x0C   // Current() command code (signed mA)
-#define BQ27220_VOLT_REG 0x08  // Voltage() command code (mV)
-
-// Analog DS3231 RTC I2C
-#define I2C_ADDR_DS3231 0x68  // RTC I2C address
-#define DS3231_SEC_REG 0x00   // Seconds command code (BCD)
-
-// QST QMI8658 IMU I2C
-#define I2C_ADDR_QMI8658 0x6B        // IMU I2C address
-#define I2C_ADDR_QMI8658_ALT 0x6A    // IMU I2C fallback address
-#define QMI8658_WHO_AM_I_REG 0x00    // WHO_AM_I command code
-#define QMI8658_WHO_AM_I_VALUE 0x05  // WHO_AM_I expected value
-
 class HalGPIO {
 #if CROSSPOINT_EMULATED == 0
   InputManager inputMgr;
-#if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_STICKY
-  StaticSemaphore_t activitySemaphoreStorage{};
-  SemaphoreHandle_t activitySemaphore = nullptr;
-  bool activityInterruptsReady = false;
-  static void IRAM_ATTR signalActivityFromIsr(void* context);
-  void attachActivityInterrupts();
-#endif
+  ButtonInputBuffer::Frame buttonFrame;
 #endif
 
   bool lastUsbConnected = false;
   bool usbStateChanged = false;
-  uint8_t previousCapacitivePageButtons = 0;
-  bool capacitivePagePressed = false;
+  bool usbStateSampled = false;
+  unsigned long lastUsbPollMs = 0;
 
  public:
+  // HAL-owned, normalized multi-touch representation. Activities must not
+  // depend on the SDK's controller-specific touch snapshot type.
+  struct TouchContact {
+    uint8_t id = 0;
+    float nx = 0.0f;
+    float ny = 0.0f;
+  };
+
+  struct TouchSnapshot {
+    // Mirror the SDK's bounded capture capacity while keeping app code
+    // independent of its controller-specific snapshot type.
+    static constexpr uint8_t MAX_CONTACTS = InputManager::MAX_TOUCH_CONTACTS;
+    uint8_t count = 0;
+    // Actual controller count. This may exceed count when the SDK truncates a
+    // frame, allowing firmware to opt into exact cardinalities safely.
+    uint8_t reportedCount = 0;
+    TouchContact contacts[MAX_CONTACTS];
+  };
+
+  struct CompletedMultiTouchSwipe {
+    uint8_t contactCount = 0;
+    float nxStart = 0.0f;
+    float nyStart = 0.0f;
+    float nxEnd = 0.0f;
+    float nyEnd = 0.0f;
+    unsigned long durationMs = 0;
+  };
+
+  struct CompletedMultiTouchRotation {
+    float degrees = 0.0f;
+    float nxCenter = 0.0f;
+    float nyCenter = 0.0f;
+    unsigned long durationMs = 0;
+  };
+
   enum class DeviceType : uint8_t { X4, X3 };
 
  private:
@@ -72,19 +82,25 @@ class HalGPIO {
 
   // True when the board's page buttons sit on the left/right screen edges
   // (X3, X4 Pro) rather than an off-screen vertical rocker. Drives side-hint
-  // placement and the flipped large-step direction in selection activities.
-  // Keyed off the active BoardConfig profile, not the X3/X4 runtime detection.
+  // placement, the flipped large-step direction in selection activities, and
+  // the keyboard's side-gutter reserve. Keyed off the active BoardConfig
+  // profile, not the X3/X4 runtime detection.
   bool hasEdgeSideButtons() const;
 
   // Start button GPIO and setup SPI for screen and SD card
   void begin();
-  void prepareForDeepSleep();
 
   // Button input methods
   void update();
-  void waitForActivity(uint32_t timeoutMs);
-  void signalActivity();
-  uint32_t nextInputServiceDelayMs(uint32_t maximum) const;
+  void startButtonCapture();
+  void stopButtonCapture();
+  bool prepareForDeepSleep();
+  bool hasToggleSwitch() const;
+  bool isToggleSwitchOn() const;
+  uint32_t buttonSampleTime() const;
+  bool hasPendingButtonInput() const;
+  // Returns early on a hardware input edge; retains timed polling as fallback.
+  bool waitForInput(uint32_t timeoutMs);
   bool isPressed(uint8_t buttonIndex) const;
   bool wasPressed(uint8_t buttonIndex) const;
   bool wasAnyPressed() const;
@@ -92,59 +108,70 @@ class HalGPIO {
   bool wasAnyReleased() const;
   unsigned long getHeldTime() const;
   unsigned long getPowerButtonHeldTime() const;
-  // True when any button contact is closed right now, read straight from the
-  // hardware (ADC ladder off its idle rail, or the power GPIO asserted), without
-  // going through the debounced state. Cheap enough to call every few ms.
-  bool rawInputActive();
+#if CROSSINK_APP_CAP_TOUCH
   bool hasTouch() const;
-  // Capacitive Home key reported by the touch controller (X4 Pro). The tap
-  // event fires on release and excludes a long hold.
+  bool supportsMultiTouch() const;
+  TouchSnapshot getTouchSnapshot() const;
+  bool wasCompletedMultiTouchSwipe(CompletedMultiTouchSwipe& swipe) const;
+  bool wasCompletedMultiTouchRotation(CompletedMultiTouchRotation& rotation) const;
+  // Capacitive home key under the bezel, reported by the touch controller
+  // (e.g. X4 Pro's GT911 key). Tap = short press (fires on release, the primary
+  // "home" action); LongPress = held ~700ms (a hold shortcut, e.g. reader menu).
   bool hasHomeKey() const;
   bool wasHomeKeyPressed() const;
   bool wasHomeKeyTapped() const;
   bool wasHomeKeyLongPressed() const;
   bool wasTouchTap(float& nx, float& ny) const;
   bool wasTouchDown(float& nx, float& ny) const;
-  bool wasCapacitivePagePressed() const { return capacitivePagePressed; }
-  bool isCapacitivePagePressed(uint8_t buttonIndex) const {
-    return buttonIndex < 8 && (previousCapacitivePageButtons & (1u << buttonIndex)) != 0;
-  }
   // Raw release edge, reported even when the contact was not a tap (swipe end,
   // drag-off). Snapshot builders forward it so interaction routing can clear
   // pressed state.
   bool wasTouchReleased() const;
   bool isTouchTapCandidate(float& nx, float& ny, unsigned long& heldMs) const;
-  bool isTouchHeldAt(float& nx, float& ny) const;
-  // One-shot long-press, fired by the SDK classifier while the finger is still
-  // down (stationary contact held past its threshold). Position = touch-down
-  // point. Callers that act on it should suppressTouchContact() so the lift
-  // cannot also tap.
   bool wasTouchLongPress(float& nx, float& ny) const;
-  // Ignore the remainder of the current contact (its continued hold and its
-  // release edge). Self-clears once the contact ends.
   void suppressTouchContact();
+  bool isTouchHeldAt(float& nx, float& ny) const;
   unsigned long lastTouchHeldMs() const;
   bool wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const;
   bool wasTouchActivity() const;
+#else
+  constexpr bool hasTouch() const { return false; }
+  constexpr bool supportsMultiTouch() const { return false; }
+  constexpr TouchSnapshot getTouchSnapshot() const { return {}; }
+  constexpr bool wasCompletedMultiTouchSwipe(CompletedMultiTouchSwipe&) const { return false; }
+  constexpr bool wasCompletedMultiTouchRotation(CompletedMultiTouchRotation&) const { return false; }
+  constexpr bool hasHomeKey() const { return false; }
+  constexpr bool wasHomeKeyPressed() const { return false; }
+  constexpr bool wasHomeKeyTapped() const { return false; }
+  constexpr bool wasHomeKeyLongPressed() const { return false; }
+#endif
   void setSharedConfirmPowerShortPressEmitsPower(bool enabled);
 
-  // Verify that the physical power button remains held through input debounce.
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  bool isPowerButtonPhysicallyPressed() const { return inputMgr.isPowerButtonPhysicallyPressed(); }
+#endif
+
+  // Verify the physical power button through debounce, then require a long
+  // hold when the saved shortcut does not permit short-press wake.
   // Returns true if verification succeeded, false if device should return to sleep.
   // Should only be called when wakeup reason is PowerButton.
-  bool verifyPowerButtonWakeup();
+  bool verifyPowerButtonWakeup(bool shortPressWakes, uint16_t longHoldMs);
 
   // Check if USB is connected
   bool isUsbConnected() const;
 
+  // Return the latest loop-owned sample. Before the first update(), fall back
+  // to a direct probe so setup-time callers still report external power.
+  bool isUsbConnectedCached() const;
+
   // Whether a cold boot with no USB detected can be trusted to mean a held
-  // power button (Xteink-style button-energized rail with reliable USB
-  // detection). When false, cold boots always proceed to a normal boot.
+  // power button on the active board's power topology.
   bool coldBootImpliesPowerButton() const;
 
   // Returns true once per edge (plug or unplug) since the last update()
   bool wasUsbStateChanged() const;
 
-  enum class WakeupReason { PowerButton, Timer, AfterFlash, AfterUSBPower, Other };
+  enum class WakeupReason { PowerButton, AfterFlash, AfterUSBPower, Other };
 
   WakeupReason getWakeupReason() const;
 

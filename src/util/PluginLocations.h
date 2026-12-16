@@ -1,7 +1,12 @@
 #pragma once
+
+#include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "network/ProtectedPaths.h"
 
 // Plugin folders may live under any of these SD roots; earlier roots win on
 // name collisions. /.crosspoint/plugins is the historical home; /plugins and
@@ -9,6 +14,18 @@
 // computer.
 namespace PluginLocations {
 inline constexpr const char* ROOTS[] = {"/.crosspoint/plugins", "/plugins", "/.plugins"};
+inline constexpr size_t MAX_PLUGINS = 16;
+inline constexpr size_t MAX_NAME_BYTES = 80;
+inline bool validName(const std::string& name) {
+  if (name.empty() || name.size() > MAX_NAME_BYTES || name.front() == '.' || name.front() == ' ' ||
+      name.back() == '.' || name.back() == ' ' || name.find("..") != std::string::npos)
+    return false;
+  if (std::any_of(name.begin(), name.end(), [](unsigned char c) {
+        return c < 32 || c == 127 || std::string_view("/\\:*?\"<>|").find(c) != std::string_view::npos;
+      }))
+    return false;
+  return !protectedpaths::isShortAlias(name.data(), name.data() + name.size());
+}
 inline constexpr size_t ROOT_COUNT = sizeof(ROOTS) / sizeof(ROOTS[0]);
 inline constexpr const char* INSTALL_MARKER = ".installing";
 
@@ -26,26 +43,7 @@ inline bool shouldReuseInstalledBundleDir(const std::string& destDir, const std:
   return !subdir.empty() && subdir.find('/') == std::string::npos && isPluginRoot(destDir);
 }
 
-// What this firmware tells plugins and catalogs it supports (reported by
-// /api/status and matched against a catalog item's `compatibility`). Only list
-// a capability once the generic catalog code really implements it.
-inline constexpr const char* FIRMWARE_FAMILY = "crosspoint";
-inline constexpr int PLUGIN_API = 1;
-inline constexpr const char* PLUGIN_CAPABILITIES = "catalog.lists,catalog.notices,catalog.bundle_install,catalog.version_tracking";
-
-// Plugin Hub (https://github.com/crosspoint-reader/crosspoint-plugin-hub) is an
-// ordinary SD plugin. When it is absent the plugin picker offers a built-in
-// bootstrap catalog (see PluginCatalogActivity) that installs it.
-inline constexpr const char* HUB_NAME = "pluginhub";
-inline constexpr const char* HUB_BOOTSTRAP_URL =
-    "https://raw.githubusercontent.com/crosspoint-reader/crosspoint-plugin-hub/main/bootstrap-catalog.json";
-// A bundle install drops this file in the plugin folder just before swapping
-// files in, and removes it once every file landed. A folder still carrying it
-// is a half-installed plugin and is not discovered.
-inline constexpr const char* INSTALLING_MARKER = ".installing";
-
 enum class DeviceKind { None, Catalog, Background };
-enum class PickerAction { None, Catalog, Readme };
 
 constexpr bool isDiscoverableEntry(const bool quarantined, const bool hasPluginJs, const bool hasDevice,
                                    const bool hasManifest) {
@@ -56,13 +54,6 @@ constexpr DeviceKind classifyDeviceManifest(const bool hasBrowseUrl, const bool 
   if (hasBrowseUrl) return DeviceKind::Catalog;
   if (hasEvents) return DeviceKind::Background;
   return DeviceKind::None;
-}
-
-// A catalog opens; any other plugin with a README shows it (web-only plugins
-// included, so their setup notes are readable on the device).
-constexpr PickerAction pickerAction(const DeviceKind kind, const bool hasReadme) {
-  if (kind == DeviceKind::Catalog) return PickerAction::Catalog;
-  return hasReadme ? PickerAction::Readme : PickerAction::None;
 }
 
 // Exactly MAJOR.MINOR.PATCH: three digit-only components, nothing else (no

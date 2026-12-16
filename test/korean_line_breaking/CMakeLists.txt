@@ -1,8 +1,9 @@
 add_executable(KoreanLineBreakingTest
   KoreanLineBreakingTest.cpp
+  PartialLineLayoutTest.cpp
   ${REPO_ROOT}/lib/Epub/Epub/ParsedText.cpp
-  ${REPO_ROOT}/lib/Epub/Epub/WordStore.cpp
   ${REPO_ROOT}/lib/Epub/Epub/blocks/TextBlock.cpp
+  ${REPO_ROOT}/lib/Epub/Epub/RuledLineLayout.cpp
   ${REPO_ROOT}/lib/Epub/Epub/hyphenation/Hyphenator.cpp
   ${REPO_ROOT}/lib/Epub/Epub/hyphenation/LanguageRegistry.cpp
   ${REPO_ROOT}/lib/Epub/Epub/hyphenation/LiangHyphenation.cpp
@@ -13,7 +14,8 @@ add_executable(KoreanLineBreakingTest
 )
 
 target_include_directories(KoreanLineBreakingTest PRIVATE
-  ${REPO_ROOT}/test/chapter_html_slim_parser/stubs
+  ${CMAKE_CURRENT_SOURCE_DIR}/stubs
+  ${REPO_ROOT}/test/memory_policy/stubs
   ${REPO_ROOT}/lib
   ${REPO_ROOT}/lib/Epub
   ${REPO_ROOT}/lib/Epub/Epub

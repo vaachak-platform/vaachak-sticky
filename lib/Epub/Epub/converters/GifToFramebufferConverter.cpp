@@ -5,12 +5,10 @@
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <GifCommon.h>
-#include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
 
-#include <cmath>
 #include <cstring>
 
 #include "DirectPixelWriter.h"
@@ -26,7 +24,6 @@ struct GifContext {
   int screenHeight{0};
   int srcWidth{0};
   int srcHeight{0};
-  int cropX{0}, cropY{0}, cropWidth{0}, cropHeight{0};
   int dstWidth{0};
   int dstHeight{0};
   float scale{1.f};
@@ -57,12 +54,10 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
   // Map source rows using the exact output-height ratio. During downscaling,
   // multiple source rows may map to the same output row; during upscaling, a
   // source row must be repeated across every destination row in its range.
-  if (srcY < ctx.cropY || srcY >= ctx.cropY + ctx.cropHeight) return;
-  srcY -= ctx.cropY;
-  int firstDstY = (srcY * ctx.dstHeight) / ctx.cropHeight;
+  int firstDstY = (srcY * ctx.dstHeight) / ctx.srcHeight;
   int endDstY = firstDstY + 1;
-  if (ctx.dstHeight > ctx.cropHeight) {
-    endDstY = ((srcY + 1) * ctx.dstHeight) / ctx.cropHeight;
+  if (ctx.dstHeight > ctx.srcHeight) {
+    endDstY = ((srcY + 1) * ctx.dstHeight) / ctx.srcHeight;
   }
 
   if (firstDstY <= ctx.lastDstY) firstDstY = ctx.lastDstY + 1;
@@ -70,7 +65,7 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
   if (endDstY > ctx.dstHeight) endDstY = ctx.dstHeight;
 
   DirectPixelWriter pw;
-  pw.init(*ctx.renderer);
+  pw.init(*ctx.renderer, ctx.config->useGrayscale, ctx.config->finalMonochrome);
 
   for (int dstY = firstDstY; dstY < endDstY; ++dstY) {
     ctx.lastDstY = dstY;
@@ -91,7 +86,7 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
       }
     }
 
-    int srcX = ctx.cropX;
+    int srcX = 0;
     int error = 0;
     const int outXBase = ctx.config->x;
     const bool useDithering = ctx.config->useDithering;
@@ -100,18 +95,14 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
       const int outX = outXBase + dstX;
       if (outX >= 0 && outX < ctx.screenWidth) {
         const uint8_t gray = grayRow[srcX];
-        uint8_t ditheredGray;
-        if (useDithering) {
-          ditheredGray = applyBayerDither4Level(gray, outX, outY);
-        } else {
-          ditheredGray = gray / 85;
-          if (ditheredGray > 3) ditheredGray = 3;
-        }
-        if (!ctx.config->cacheOnly) pw.writePixel(outX, ditheredGray);
+        const uint8_t ditheredGray = ctx.config->finalMonochrome ? quantizeGrayToMono(gray, dstX, dstY, useDithering)
+                                     : useDithering              ? applyBayerDither4Level(gray, outX, outY)
+                                                                 : gray / 85;
+        pw.writePixel(outX, ditheredGray);
         if (caching) cw.writePixel(outX, ditheredGray);
       }
 
-      error += ctx.cropWidth;
+      error += ctx.srcWidth;
       while (error >= ctx.dstWidth) {
         error -= ctx.dstWidth;
         srcX++;
@@ -132,7 +123,7 @@ void processGapRowsUpTo(int canvasY, GifContext& ctx) {
 }
 
 void* gifOpenWithHandle(const char* filename, int32_t* size) {
-  auto file = makeUniqueNoThrow<HalFile>();
+  auto file = makeUniqueNoThrow<FsFile>();
   if (!file) {
     LOG_ERR("GIF", "OOM: file handle for %s", filename);
     return nullptr;
@@ -142,23 +133,24 @@ void* gifOpenWithHandle(const char* filename, int32_t* size) {
     return nullptr;
   }
   *size = static_cast<int32_t>(file->size());
+  // AnimatedGIF owns the callback handle until gifCloseWithHandle releases it.
   return file.release();
 }
 
 void gifCloseWithHandle(void* handle) {
-  auto* file = reinterpret_cast<HalFile*>(handle);
+  auto* file = reinterpret_cast<FsFile*>(handle);
   if (!file) return;
   file->close();
   delete file;
 }
 
 int32_t gifReadWithHandle(GIFFILE* pFile, uint8_t* pBuf, int32_t len) {
-  auto* file = reinterpret_cast<HalFile*>(pFile->fHandle);
-  if (!file || !pBuf || len <= 0 || pFile->iPos < 0 || pFile->iPos >= pFile->iSize) {
+  auto* file = reinterpret_cast<FsFile*>(pFile->fHandle);
+  if (!file) {
     LOG_ERR("GIF", "Read requested without a file handle");
     return 0;
   }
-  int32_t bytesRead = file->read(pBuf, std::min(len, pFile->iSize - pFile->iPos));
+  int32_t bytesRead = file->read(pBuf, len);
   if (bytesRead < 0) {
     LOG_ERR("GIF", "Read failed at offset %d for %d bytes", pFile->iPos, len);
     return 0;
@@ -168,8 +160,8 @@ int32_t gifReadWithHandle(GIFFILE* pFile, uint8_t* pBuf, int32_t len) {
 }
 
 int32_t gifSeekWithHandle(GIFFILE* pFile, int32_t position) {
-  auto* file = reinterpret_cast<HalFile*>(pFile->fHandle);
-  if (!file || pFile->iSize <= 0) {
+  auto* file = reinterpret_cast<FsFile*>(pFile->fHandle);
+  if (!file) {
     LOG_ERR("GIF", "Seek requested without a file handle");
     return -1;
   }
@@ -219,12 +211,14 @@ void gifDrawCallback(GIFDRAW* pDraw) {
 }
 
 bool readGifInfoFromPath(const std::string& imagePath, GifBasicInfo& info) {
-  HalFile file;
+  FsFile file;
   if (!Storage.openFileForRead("GIF", imagePath, file)) {
     LOG_ERR("GIF", "Failed to open source for header inspection: %s", imagePath.c_str());
     return false;
   }
-  return GifCommon::readBasicInfo(file, info);
+  const bool ok = GifCommon::readBasicInfo(file, info);
+  file.close();
+  return ok;
 }
 
 constexpr size_t GIF_DECODER_APPROX_SIZE = sizeof(AnimatedGIF);
@@ -238,20 +232,16 @@ bool GifToFramebufferConverter::getDimensionsStatic(const std::string& imagePath
     LOG_ERR("GIF", "Failed to read GIF dimensions: %s", imagePath.c_str());
     return false;
   }
-  return validateAndStoreDimensions(info.canvasWidth, info.canvasHeight, out, "GIF");
+  GifToFramebufferConverter validator;
+  if (!validator.validateImageDimensions(info.canvasWidth, info.canvasHeight, "GIF", MAX_WIDTH)) return false;
+  out = {static_cast<int16_t>(info.canvasWidth), static_cast<int16_t>(info.canvasHeight)};
+  return true;
 }
 
 bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath, GfxRenderer& renderer,
                                                     const RenderConfig& config) {
   LOG_DBG("GIF", "Decoding GIF: %s", imagePath.c_str());
 
-  if (config.maxWidth <= 0 || config.maxHeight <= 0 || config.maxWidth > GifCommon::MAX_OUTPUT_DIMENSION ||
-      config.maxHeight > GifCommon::MAX_OUTPUT_DIMENSION || !std::isfinite(config.sourceCropX) ||
-      !std::isfinite(config.sourceCropY) || config.sourceCropX < 0 || config.sourceCropX >= 0.5f ||
-      config.sourceCropY < 0 || config.sourceCropY >= 0.5f || config.preserveAlpha) {
-    LOG_ERR("GIF", "Unsupported render bounds or alpha-preserving output");
-    return false;
-  }
   GifBasicInfo info;
   if (!readGifInfoFromPath(imagePath, info)) {
     LOG_ERR("GIF", "Failed to parse GIF header: %s", imagePath.c_str());
@@ -269,15 +259,15 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     return false;
   }
   ImageDimensions sourceDimensions;
-  if (!validateAndStoreDimensions(info.canvasWidth, info.canvasHeight, sourceDimensions, "GIF")) return false;
+  if (!validateImageDimensions(info.canvasWidth, info.canvasHeight, "GIF", MAX_WIDTH)) return false;
+  sourceDimensions = {static_cast<int16_t>(info.canvasWidth), static_cast<int16_t>(info.canvasHeight)};
 
-  const size_t freeHeap = HalMemory::getDefaultHeap().freeBytes;
-  if (freeHeap < MIN_FREE_HEAP_FOR_GIF) {
+  const size_t freeHeap = ESP.getFreeHeap();
+  if (freeHeap < MIN_FREE_HEAP_FOR_GIF || ESP.getMaxAllocHeap() < sizeof(AnimatedGIF)) {
     LOG_ERR("GIF", "Not enough heap for GIF decoder (%u free, need %u)", freeHeap, MIN_FREE_HEAP_FOR_GIF);
     return false;
   }
 
-  // The LZW dictionary (~32 KiB) is too large for the task stack.
   auto gif = makeUniqueNoThrow<AnimatedGIF>();
   if (!gif) {
     LOG_ERR("GIF", "OOM: AnimatedGIF decoder");
@@ -297,21 +287,17 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   ctx.srcWidth = sourceDimensions.width;
   ctx.srcHeight = sourceDimensions.height;
 
-  ctx.cropX = static_cast<int>(ctx.srcWidth * config.sourceCropX);
-  ctx.cropY = static_cast<int>(ctx.srcHeight * config.sourceCropY);
-  ctx.cropWidth = ctx.srcWidth - 2 * ctx.cropX;
-  ctx.cropHeight = ctx.srcHeight - 2 * ctx.cropY;
-  if (config.useExactDimensions) {
+  if (config.useExactDimensions && config.maxWidth > 0 && config.maxHeight > 0) {
     ctx.dstWidth = config.maxWidth;
     ctx.dstHeight = config.maxHeight;
-    ctx.scale = static_cast<float>(ctx.dstWidth) / ctx.cropWidth;
+    ctx.scale = static_cast<float>(ctx.dstWidth) / ctx.srcWidth;
   } else {
-    const float scaleX = static_cast<float>(config.maxWidth) / ctx.cropWidth;
-    const float scaleY = static_cast<float>(config.maxHeight) / ctx.cropHeight;
+    const float scaleX = static_cast<float>(config.maxWidth) / ctx.srcWidth;
+    const float scaleY = static_cast<float>(config.maxHeight) / ctx.srcHeight;
     ctx.scale = (scaleX < scaleY) ? scaleX : scaleY;
     if (ctx.scale > 1.0f) ctx.scale = 1.0f;
-    ctx.dstWidth = static_cast<int>(ctx.cropWidth * ctx.scale);
-    ctx.dstHeight = static_cast<int>(ctx.cropHeight * ctx.scale);
+    ctx.dstWidth = static_cast<int>(ctx.srcWidth * ctx.scale);
+    ctx.dstHeight = static_cast<int>(ctx.srcHeight * ctx.scale);
   }
   if (ctx.dstWidth <= 0 || ctx.dstHeight <= 0) {
     LOG_ERR("GIF", "Degenerate output dimensions %dx%d for %s", ctx.dstWidth, ctx.dstHeight, imagePath.c_str());
@@ -332,8 +318,8 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
           "GIF header: canvas=%ux%u frame=%ux%u frameOffset=%u,%u interlaced=%s "
           "renderTarget=%dx%d MAX_WIDTH=%d freeHeap=%u file=%s",
           info.canvasWidth, info.canvasHeight, info.frameWidth, info.frameHeight, info.frameX, info.frameY,
-          info.interlaced ? "yes" : "no", config.maxWidth, config.maxHeight, MAX_WIDTH,
-          HalMemory::getDefaultHeap().freeBytes, imagePath.c_str());
+          info.interlaced ? "yes" : "no", config.maxWidth, config.maxHeight, MAX_WIDTH, ESP.getFreeHeap(),
+          imagePath.c_str());
   const int rcOpen = gif->open(imagePath.c_str(), gifOpenWithHandle, gifCloseWithHandle, gifReadWithHandle,
                                gifSeekWithHandle, gifDrawCallback);
   const ScopedCleanup cleanup{[&gif]() { gif->close(); }};

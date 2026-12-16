@@ -1,21 +1,34 @@
 #include "PluginEvents.h"
 
 #include <ArduinoJson.h>
+#include <FilePublication.h>
 #include <HalStorage.h>
 #include <LibraryBuilder.h>
-#include <LibraryInventory.h>
+#include <LibraryFileTypes.h>
 #include <Logging.h>
+#include <Memory.h>
+#ifndef SIMULATOR
 #include <esp_random.h>
+#else
+#include <random>
+static uint32_t esp_random() { return std::random_device{}(); }
+#endif
+#include <DownloadFileSwap.h>
+#include <TrustedTime.h>
+#include <WiFi.h>
 #include <time.h>
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "CrossPointSettings.h"
+#include "PluginEventOutbox.h"
 #include "PluginHttp.h"
 #include "PluginLocations.h"
+#include "WifiCredentialStore.h"
 #include "components/UITheme.h"
 #include "network/ProtectedPaths.h"
 
@@ -26,13 +39,10 @@ constexpr const char* EVENT_NAMES[] = {"reader.open", "reader.exit", "reader.ses
 static_assert(sizeof(EVENT_NAMES) / sizeof(EVENT_NAMES[0]) == static_cast<size_t>(pluginevents::Event::COUNT),
               "event name table out of sync");
 
-constexpr const char* OUTBOX_NAME = "/events.jsonl";
-// Drop-oldest wholesale: a plugin that is never drained must not grow a file
-// forever, and by the time 4KB of events piled up the old ones describe stale
-// state anyway.
-constexpr size_t MAX_OUTBOX_BYTES = 4 * 1024;
+constexpr const char* OUTBOX_NAME = PluginEventOutbox::NAME;
+constexpr size_t MAX_OUTBOX_BYTES = PluginEventOutbox::MAX_OUTBOX_BYTES;
+constexpr size_t MAX_EVENT_LINE = PluginEventOutbox::MAX_EVENT_LINE;
 constexpr size_t MAX_MANIFEST_SIZE = 8 * 1024;
-constexpr size_t MAX_EVENT_LINE = 512;
 // Event handler responses are acknowledgements, not content.
 constexpr size_t MAX_EVENT_RESPONSE = 8 * 1024;
 
@@ -41,15 +51,13 @@ constexpr size_t MAX_EVENT_RESPONSE = 8 * 1024;
 // plugin list screen, not a marketplace.
 constexpr size_t MAX_EVENT_PLUGINS = 8;
 struct Subscriber {
-  char name[24] = {0};      // plugin folder name; "" = empty slot
-  char dir[64] = {0};       // "<root>/<name>"
-  uint8_t mask = 0;         // bit per Event
-  uint8_t connectMask = 0;  // events whose handler declares "connect": true
-  // Hash of each handler's "require_meta" key, 0 = unfiltered. A hash keeps
-  // emit() free of manifest reads; a collision only queues an extra event.
-  uint32_t metaKeyHash[static_cast<size_t>(pluginevents::Event::COUNT)] = {};
+  char name[81] = {0};                                    // plugin folder name; "" = empty slot
+  char dir[PluginEventOutbox::DIRECTORY_CAPACITY] = {0};  // "<root>/<name>"
+  uint8_t mask = 0;                                       // bit per Event
+  uint8_t connectMask = 0;                                // events whose handler declares "connect": true
 };
 Subscriber subscribers[MAX_EVENT_PLUGINS];
+std::mutex outboxMutex;
 
 uint8_t eventBit(const pluginevents::Event e) { return static_cast<uint8_t>(1u << static_cast<uint8_t>(e)); }
 
@@ -62,17 +70,16 @@ int eventFromName(const char* name) {
 
 std::string outboxPath(const Subscriber& sub) { return std::string(sub.dir) + OUTBOX_NAME; }
 
-// FNV-1a, never 0 (0 marks an unfiltered handler).
-uint32_t metaKeyHash(const char* key) {
-  uint32_t hash = 2166136261u;
-  for (; *key; key++) hash = (hash ^ static_cast<uint8_t>(*key)) * 16777619u;
-  return hash == 0 ? 1 : hash;
-}
-
-// The book an event is about: "book", or "path" for book.downloaded.
-const char* eventBook(JsonVariantConst vars) {
-  const char* book = vars["book"] | "";
-  return book[0] != '\0' ? book : (vars["path"] | "");
+bool writeOutbox(const std::string& path, const char* bytes, size_t size) {
+  const std::string part = path + ".part";
+  HalFile file = Storage.open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC);
+  const bool written = file && file.write(reinterpret_cast<const uint8_t*>(bytes), size) == size && file.sync();
+  const bool closed = file.close();
+  if (!written || !closed || !DownloadFileSwap::publish(path)) {
+    LOG_ERR("PEVT", "Outbox write failed: %s", path.c_str());
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -80,6 +87,7 @@ const char* eventBook(JsonVariantConst vars) {
 namespace pluginevents {
 
 void refreshSubscriptions() {
+  std::lock_guard<std::mutex> guard(outboxMutex);
   for (auto& sub : subscribers) sub = Subscriber{};
 
   size_t slot = 0;
@@ -105,23 +113,14 @@ void refreshSubscriptions() {
     if (deserializeJson(doc, raw, DeserializationOption::Filter(filter)) != DeserializationError::Ok) continue;
     uint8_t mask = 0;
     uint8_t connectMask = 0;
-    uint32_t metaHashes[static_cast<size_t>(Event::COUNT)] = {};
     for (JsonPairConst kv : doc["events"].as<JsonObjectConst>()) {
       const int e = eventFromName(kv.key().c_str());
       if (e < 0) {
         LOG_DBG("PEVT", "%s: unknown event '%s' ignored", entry.name.c_str(), kv.key().c_str());
         continue;
       }
-      // A filter that is not a string must not fall back to "every book".
-      JsonVariantConst requireMeta = kv.value()["require_meta"];
-      if (!requireMeta.isNull() && !requireMeta.is<const char*>()) {
-        LOG_ERR("PEVT", "%s: %s require_meta is not a string; handler ignored", entry.name.c_str(), kv.key().c_str());
-        continue;
-      }
       mask |= static_cast<uint8_t>(1u << e);
       if (kv.value()["connect"] | false) connectMask |= static_cast<uint8_t>(1u << e);
-      const char* requiredMeta = requireMeta | "";
-      if (requiredMeta[0] != '\0') metaHashes[e] = metaKeyHash(requiredMeta);
     }
     // sleep.enter exists to act before the chip powers down (sleep image,
     // pre-sleep sync), so subscribing implies "connect": true; requiring the
@@ -134,13 +133,13 @@ void refreshSubscriptions() {
     strncpy(sub.dir, entry.dir.c_str(), sizeof(sub.dir) - 1);
     sub.mask = mask;
     sub.connectMask = connectMask;
-    memcpy(sub.metaKeyHash, metaHashes, sizeof(metaHashes));
     LOG_DBG("PEVT", "%s subscribes mask=0x%02x", sub.name, sub.mask);
   }
 }
 
 bool anySubscriber(const Event e) {
   if (!SETTINGS.pluginsEnabled) return false;
+  std::lock_guard<std::mutex> guard(outboxMutex);
   for (const auto& sub : subscribers) {
     if (sub.name[0] != '\0' && (sub.mask & eventBit(e))) return true;
   }
@@ -148,6 +147,8 @@ bool anySubscriber(const Event e) {
 }
 
 uint8_t subscriptionMask(const char* plugin) {
+  if (!SETTINGS.pluginsEnabled) return 0;
+  std::lock_guard<std::mutex> guard(outboxMutex);
   for (const auto& sub : subscribers) {
     if (sub.name[0] != '\0' && strcmp(sub.name, plugin) == 0) return sub.mask;
   }
@@ -156,6 +157,7 @@ uint8_t subscriptionMask(const char* plugin) {
 
 bool wantsConnectAny() {
   if (!SETTINGS.pluginsEnabled) return false;
+  std::lock_guard<std::mutex> guard(outboxMutex);
   for (const auto& sub : subscribers) {
     if (sub.name[0] == '\0' || sub.connectMask == 0) continue;
     std::string raw;
@@ -173,78 +175,48 @@ bool wantsConnectAny() {
 void emit(const Event e, const Var* vars, const size_t varCount) {
   if (!anySubscriber(e)) return;
 
-  // One line: {"e":"reader.exit","id":"3fa9c21b-7","ts":1734212345,"vars":{"book":"...","percent":"74"}}
-  JsonDocument doc;
-  doc["e"] = EVENT_NAMES[static_cast<size_t>(e)];
-  // Unique id for server-side dedupe of at-least-once delivery: a per-boot
-  // nonce plus an in-session counter, unique across queued events and reboots
-  // without an SD read-modify-write per event. ts alone repeats (1-second
-  // resolution, and 0 whenever the clock was never set).
-  static const uint32_t bootNonce = esp_random();
-  static uint32_t seq = 0;
-  char id[24];
-  snprintf(id, sizeof(id), "%08lx-%lu", static_cast<unsigned long>(bootNonce), static_cast<unsigned long>(++seq));
-  doc["id"] = id;
-  // Best-effort unix time: 0 when the clock was never set (no RTC, no NTP yet).
-  doc["ts"] = static_cast<long long>(time(nullptr));
-  JsonObject varsObj = doc["vars"].to<JsonObject>();
-  for (size_t i = 0; i < varCount; i++) {
-    varsObj[vars[i].key] = vars[i].value;
-  }
-  std::string line;
-  line.reserve(160);
-  serializeJson(doc, line);
-  line += '\n';
-  if (line.size() > MAX_EVENT_LINE) {
-    LOG_ERR("PEVT", "event line too large (%u); dropped", static_cast<unsigned>(line.size()));
-    return;
+  std::lock_guard<std::mutex> guard(outboxMutex);
+  HeapByteBuffer line;
+  size_t lineSize = 0;
+  {
+    // One line: {"e":"reader.exit","id":"3fa9c21b-7","ts":1734212345,"vars":{"book":"...","percent":"74"}}
+    JsonDocument doc;
+    doc["e"] = EVENT_NAMES[static_cast<size_t>(e)];
+    // Unique id for server-side dedupe of at-least-once delivery.
+    static const uint32_t bootNonce = esp_random();
+    static uint32_t seq = 0;
+    char id[24];
+    snprintf(id, sizeof(id), "%08lx-%lu", static_cast<unsigned long>(bootNonce), static_cast<unsigned long>(++seq));
+    doc["id"] = id;
+    // Best-effort unix time: 0 when the clock was never set (no RTC, no NTP yet).
+    doc["ts"] = static_cast<long long>(trustedtime::trustedNow());
+    JsonObject varsObj = doc["vars"].to<JsonObject>();
+    for (size_t i = 0; i < varCount; i++) {
+      varsObj[vars[i].key] = vars[i].value;
+    }
+    if (doc.overflowed()) {
+      LOG_ERR("PEVT", "Cannot allocate plugin event JSON");
+      return;
+    }
+    const size_t bytes = measureJson(doc);
+    if (bytes >= MAX_EVENT_LINE) {
+      LOG_ERR("PEVT", "Event line too large (%u); dropped", static_cast<unsigned>(bytes));
+      return;
+    }
+    // Exact, fallible allocation once for all subscribers. A maximum 2 KiB
+    // event does not belong on the loop stack. Release the JSON pool before I/O.
+    lineSize = bytes + 1;
+    line = makeDefaultByteBufferNoThrow(lineSize);
+    if (!line || serializeJson(doc, reinterpret_cast<char*>(line.get()), lineSize) != bytes) {
+      LOG_ERR("PEVT", "Cannot serialize plugin event (%u bytes); dropped", static_cast<unsigned>(lineSize));
+      return;
+    }
+    line[bytes] = '\n';
   }
 
-  // The book's sidecar, read once and shared by every filtered handler.
-  pluginhttp::Headers meta;
-  bool metaLoaded = false;
   for (const auto& sub : subscribers) {
     if (sub.name[0] == '\0' || !(sub.mask & eventBit(e))) continue;
-    const uint32_t wanted = sub.metaKeyHash[static_cast<size_t>(e)];
-    if (wanted != 0) {
-      // Filtered at queue time, so other books' events take no outbox space
-      // and never make the sleep path bring WiFi up.
-      if (!metaLoaded) {
-        const char* book = eventBook(doc["vars"]);
-        if (book[0] != '\0') pluginhttp::loadConfigFile(std::string(book) + ".meta.json", meta);
-        metaLoaded = true;
-      }
-      bool matched = false;
-      for (const auto& kv : meta) {
-        if (!kv.second.empty() && metaKeyHash(kv.first.c_str()) == wanted) {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) continue;
-    }
-    const std::string path = outboxPath(sub);
-    HalFile file = Storage.open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND);
-    if (!file || !file.isOpen()) {
-      LOG_ERR("PEVT", "%s: outbox open failed", sub.name);
-      continue;
-    }
-    if (file.fileSize() > MAX_OUTBOX_BYTES) {
-      // Drop-oldest wholesale (see MAX_OUTBOX_BYTES).
-      file.close();  // explicit: remove follows on the same path
-      Storage.remove(path.c_str());
-      file = Storage.open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND);
-      if (!file || !file.isOpen()) continue;
-      LOG_DBG("PEVT", "%s: outbox over cap, dropped", sub.name);
-    }
-    const uint64_t before = file.fileSize64();
-    if (file.write(reinterpret_cast<const uint8_t*>(line.data()), line.size()) != line.size()) {
-      // A torn line would glue the next event onto it and the drain would drop
-      // both as corrupt: cut back to the last complete line, losing only this one.
-      LOG_ERR("PEVT", "%s: short outbox append; event dropped", sub.name);
-      file.truncate(before);
-    }
-    file.flush();
+    PluginEventOutbox::append(sub.dir, reinterpret_cast<const char*>(line.get()), lineSize);
   }
 }
 
@@ -338,7 +310,7 @@ std::string drainSubstituted(std::string tpl, const std::string& token, const pl
 // `token` is shared across the drain: a 401-minted refresh persists to the
 // remaining lines instead of re-minting per line.
 bool deliverLine(const DrainManifest& mf, const std::string& lineText, std::string& token,
-                 const pluginhttp::Headers& config, GfxRenderer* renderer) {
+                 const pluginhttp::Headers& config, GfxRenderer* renderer, uint32_t deadline = 0) {
   JsonDocument doc;
   if (deserializeJson(doc, lineText) != DeserializationError::Ok) return true;  // corrupt line: drop
   const int e = eventFromName(doc["e"] | "");
@@ -360,13 +332,20 @@ bool deliverLine(const DrainManifest& mf, const std::string& lineText, std::stri
   // flat fields written at download time) as {meta.*} variables, e.g. a
   // service book id for a sync handler.
   pluginhttp::Headers meta;
-  const char* book = eventBook(vars);
+  const char* book = vars["book"] | "";
   if (book[0] != '\0') {
     pluginhttp::loadConfigFile(std::string(book) + ".meta.json", meta);
     for (auto& kv : meta) kv.first = "{meta." + kv.first + "}";
   }
 
+  const auto expired = [deadline]() { return deadline && static_cast<int32_t>(millis() - deadline) >= 0; };
+  const auto timeout = [deadline]() -> uint32_t {
+    if (!deadline) return 30000;
+    const int32_t remaining = static_cast<int32_t>(deadline - millis());
+    return remaining > 0 ? static_cast<uint32_t>(remaining) : 1;
+  };
   const auto run = [&](const std::string& tok) {
+    if (expired()) return -1;
     pluginhttp::Headers headers;
     headers.reserve(handler->req.headers.size());
     for (const auto& h : handler->req.headers) {
@@ -380,49 +359,29 @@ bool deliverLine(const DrainManifest& mf, const std::string& lineText, std::stri
         LOG_ERR("PEVT", "unsafe download dest rejected: %s", dest.c_str());
         return 200;  // treat as delivered: retrying can never fix the manifest
       }
-      if (dest == "/sleep.bmp" && Storage.exists("/wallpapers/.active")) {
-        LOG_INF("PEVT", "skipping /sleep.bmp download because active wallpaper is set");
-        return 200;
-      }
       // Generous for images (a 4-bit 800x480 BMP is ~192KB), still bounded.
       constexpr size_t MAX_EVENT_DOWNLOAD = 1024 * 1024;
       // Stream to a sibling temp and swap it in only on a clean 2xx, so a
       // 404/500 error body can never replace an existing dest (e.g. /sleep.bmp).
-      const std::string tmp = dest + ".part";
+      std::string tmp;
+      if (!FilePublication::stagePath(dest, "plugin-event", tmp)) return -1;
       const int st = pluginhttp::requestToFile(
           nullptr, drainSubstituted(handler->req.url, tok, config, meta, vars, ts, id), handler->req.method,
           drainSubstituted(handler->req.body, tok, config, meta, vars, ts, id), headers, tmp.c_str(),
-          MAX_EVENT_DOWNLOAD);
+          MAX_EVENT_DOWNLOAD, expired, timeout());
       if (st >= 200 && st < 300) {
-        // rename won't overwrite an existing file, so park the old dest as a
-        // backup and restore it if the swap fails: a failed commit must not
-        // lose both the old file and the fresh download. -1 (local failure,
-        // same convention as pluginhttp) keeps the line queued for retry.
-        const std::string bak = dest + ".bak";
-        Storage.remove(bak.c_str());
-        const bool hadDest = Storage.exists(dest.c_str());
-        if (hadDest && !Storage.rename(dest.c_str(), bak.c_str())) {
-          Storage.remove(tmp.c_str());
-          return -1;
-        }
-        if (!Storage.rename(tmp.c_str(), dest.c_str())) {
-          Storage.remove(tmp.c_str());
-          if (hadDest && !Storage.rename(bak.c_str(), dest.c_str())) {
-            LOG_ERR("PEVT", "restore of %s failed", dest.c_str());
-          }
-          return -1;
-        }
-        Storage.remove(bak.c_str());
-        if (library::inventory::bookName(dest)) library::markLibraryIndexDirty();
+        if (!FilePublication::publish(tmp.c_str(), dest.c_str())) return -1;
+        if (library::fileTypeFor(dest)) library::invalidateLibraryIndex();
       } else {
         Storage.remove(tmp.c_str());
       }
       return st;
     }
     String response;
-    return pluginhttp::request(
-        nullptr, drainSubstituted(handler->req.url, tok, config, meta, vars, ts, id), handler->req.method,
-        drainSubstituted(handler->req.body, tok, config, meta, vars, ts, id), headers, response, MAX_EVENT_RESPONSE);
+    return pluginhttp::request(nullptr, drainSubstituted(handler->req.url, tok, config, meta, vars, ts, id),
+                               handler->req.method,
+                               drainSubstituted(handler->req.body, tok, config, meta, vars, ts, id), headers, response,
+                               MAX_EVENT_RESPONSE, nullptr, expired, timeout());
   };
 
   int status = run(token);
@@ -439,7 +398,7 @@ bool deliverLine(const DrainManifest& mf, const std::string& lineText, std::stri
     if (pluginhttp::mintPasswordToken(nullptr, drainSubstituted(mf.authReq.url, token, config, meta, vars, ts, id),
                                       mf.authReq.method,
                                       drainSubstituted(mf.authReq.body, token, config, meta, vars, ts, id), authHeaders,
-                                      mf.authTokenPath, minted)) {
+                                      mf.authTokenPath, minted, expired, timeout())) {
       pluginhttp::saveTokenToFile(mf.tokenFile, mf.tokenPath, minted);
       token = minted;
       status = run(token);
@@ -455,14 +414,24 @@ bool deliverLine(const DrainManifest& mf, const std::string& lineText, std::stri
 
 }  // namespace
 
-void drain(GfxRenderer* renderer, const size_t maxEvents) {
+enum class DrainMode { Ordered, Sleep, Connect };
+constexpr size_t MAX_SLEEP_CONNECT_DELIVERIES = 4;  // Match CrossPoint's default ordered drain.
+
+static int queuedEvent(const std::string& raw, size_t start, size_t end) {
+  JsonDocument event;
+  if (deserializeJson(event, raw.data() + start, end - start) != DeserializationError::Ok) return -1;
+  return eventFromName(event["e"] | "");
+}
+static void drainQueued(GfxRenderer* renderer, size_t maxEvents, DrainMode mode, uint32_t deadline = 0) {
   if (!SETTINGS.pluginsEnabled) return;
+  std::lock_guard<std::mutex> guard(outboxMutex);
   size_t budget = maxEvents;
+  const auto expired = [deadline]() { return deadline && static_cast<int32_t>(millis() - deadline) >= 0; };
   for (const auto& sub : subscribers) {
-    if (budget == 0) break;
+    if (budget == 0 || expired()) break;
     if (sub.name[0] == '\0') continue;
     const std::string path = outboxPath(sub);
-    if (!Storage.exists(path.c_str())) continue;
+    if (!DownloadFileSwap::recover(path) || !Storage.exists(path.c_str())) continue;
 
     std::string raw;
     if (!Storage.readFileToString("PEVT", path, MAX_OUTBOX_BYTES + MAX_EVENT_LINE, raw)) continue;
@@ -484,6 +453,60 @@ void drain(GfxRenderer* renderer, const size_t maxEvents) {
     // Pre-build the substitution patterns (see drainSubstituted).
     for (auto& kv : config) kv.first = "{cfg." + kv.first + "}";
 
+    if (mode == DrainMode::Connect) {
+      // Replay opt-in events in queue order. A failure stalls only this
+      // subscriber. Keep all skipped, failed, and unattempted lines on disk.
+      bool changed = false;
+      for (size_t start = 0; start < raw.size() && budget > 0 && !expired();) {
+        size_t nl = raw.find('\n', start);
+        if (nl == std::string::npos) nl = raw.size();
+        const size_t end = nl < raw.size() ? nl + 1 : nl;
+        const int e = queuedEvent(raw, start, nl);
+        if (e < 0 || e == static_cast<int>(Event::SleepEnter) || !(sub.connectMask & (1u << e))) {
+          start = end;
+          continue;
+        }
+        if (!deliverLine(mf, raw.substr(start, nl - start), token, config, renderer, deadline)) break;
+        // The suffix slides into this offset; each source line is parsed once.
+        raw.erase(start, end - start);
+        changed = true;
+        --budget;
+      }
+      if (changed) {
+        if (raw.empty())
+          Storage.remove(path.c_str());
+        else
+          writeOutbox(path, raw.data(), raw.size());
+      }
+      continue;
+    }
+
+    if (mode == DrainMode::Sleep) {
+      // Prioritize the latest sleep event for this plugin. Preserve all other
+      // queued events, including old failed sleep events, for ordinary replay.
+      size_t selected = std::string::npos, end = 0;
+      for (size_t start = 0; start < raw.size();) {
+        size_t next = raw.find('\n', start);
+        if (next == std::string::npos) next = raw.size();
+        if (queuedEvent(raw, start, next) == static_cast<int>(Event::SleepEnter)) {
+          selected = start;
+          end = next < raw.size() ? next + 1 : next;
+        }
+        start = next + 1;
+      }
+      if (selected != std::string::npos) {
+        --budget;
+        if (deliverLine(mf, raw.substr(selected, end - selected), token, config, renderer, deadline)) {
+          raw.erase(selected, end - selected);
+          if (raw.empty())
+            Storage.remove(path.c_str());
+          else
+            writeOutbox(path, raw.data(), raw.size());
+        }
+      }
+      continue;
+    }
+
     // Walk lines; stop at the first failure so order is preserved.
     size_t pos = 0;
     bool stalled = false;
@@ -492,9 +515,8 @@ void drain(GfxRenderer* renderer, const size_t maxEvents) {
       if (nl == std::string::npos) nl = raw.size();
       const std::string lineText = raw.substr(pos, nl - pos);
       if (!lineText.empty()) {
-        if (deliverLine(mf, lineText, token, config, renderer)) {
-          budget--;
-        } else {
+        --budget;
+        if (!deliverLine(mf, lineText, token, config, renderer)) {
           stalled = true;
           break;
         }
@@ -505,14 +527,52 @@ void drain(GfxRenderer* renderer, const size_t maxEvents) {
     if (pos >= raw.size() && !stalled) {
       Storage.remove(path.c_str());
     } else if (pos > 0) {
-      // Rewrite the unprocessed tail so delivered events are not replayed.
-      // writeFile keeps the old outbox if the rewrite fails: replaying delivered
-      // events beats losing undelivered ones.
-      if (!Storage.writeFile(path.c_str(), String(raw.c_str() + pos))) {
-        LOG_ERR("PEVT", "%s: outbox rewrite failed", sub.name);
-      }
+      // Publish the tail without risking undelivered events on a short write.
+      writeOutbox(path, raw.data() + pos, raw.size() - pos);
     }
     LOG_DBG("PEVT", "%s: drained (stalled=%d)", sub.name, stalled);
+  }
+}
+
+void drain(GfxRenderer* renderer, size_t maxEvents) { drainQueued(renderer, maxEvents, DrainMode::Ordered); }
+
+void pollOnline() {
+  static uint32_t last = 0;
+  static int lastEnabled = -1;
+  if (lastEnabled != SETTINGS.pluginsEnabled) {
+    lastEnabled = SETTINGS.pluginsEnabled;
+    refreshSubscriptions();
+  }
+  if (!SETTINGS.pluginsEnabled || WiFi.status() != WL_CONNECTED || millis() - last < 30000) return;
+  last = millis();
+  trustedtime::startSync();
+  refreshSubscriptions();
+  drain(nullptr, 1);
+}
+void queueSleep(const char* book, int progress) {
+  if (!SETTINGS.pluginsEnabled) return;
+  refreshSubscriptions();
+  char percent[8];
+  snprintf(percent, sizeof(percent), "%d", progress);
+  const Var vars[] = {{"book", book}, {"percent", percent}};
+  emit(Event::SleepEnter, vars, book[0] ? 2 : 0);
+}
+
+void deliverSleepEvents() {
+  if (!SETTINGS.pluginsEnabled) return;
+  if (WiFi.status() != WL_CONNECTED && wantsConnectAny()) {
+    const auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
+    if (credential) {
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(credential->ssid.c_str(), credential->password.c_str());
+      const uint32_t start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) delay(50);
+    }
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    const uint32_t deadline = millis() + 10000;
+    drainQueued(nullptr, MAX_EVENT_PLUGINS, DrainMode::Sleep, deadline);
+    drainQueued(nullptr, MAX_SLEEP_CONNECT_DELIVERIES, DrainMode::Connect, deadline);
   }
 }
 

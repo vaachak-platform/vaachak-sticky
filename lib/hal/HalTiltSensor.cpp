@@ -14,19 +14,30 @@ bool HalTiltSensor::readGyro(float& gx, float& gy, float& gz) const {
 }
 
 void HalTiltSensor::begin() {
-  _available = _sdkImu.begin();
-  if (_available) {
-    _initMs = millis();
-    _lastPollMs = millis();
-    // begin() leaves the sensors sampling; stand them by until tilt page turn
-    // actually wakes them, so a disabled IMU doesn't drain the battery.
-    if (!_sdkImu.sleep()) {
-      LOG_ERR("GYR", "IMU standby failed");
-    }
-    LOG_INF("GYR", "SDK IMU initialized");
+#ifdef FORCE_TILT_SENSOR_AVAILABLE
+  _available = true;
+  _isAwake = false;
+  _initMs = millis();
+  _lastPollMs = millis();
+  LOG_INF("GYR", "Tilt sensor override active via build flag");
+  return;
+#endif
+
+  _available = false;
+  if (!_sdkImu.begin()) {
+    LOG_ERR("GYR", "SDK IMU not found");
     return;
   }
-  LOG_ERR("GYR", "SDK IMU not found");
+  // Stand by even accelerometer-only parts; they cannot drive gyro page turns.
+  if (!_sdkImu.sleep()) LOG_ERR("GYR", "IMU standby failed");
+  _available = _sdkImu.hasGyroscope();
+  if (!_available) {
+    LOG_INF("GYR", "IMU has no gyroscope");
+    return;
+  }
+  _initMs = millis();
+  _lastPollMs = millis();
+  LOG_INF("GYR", "SDK IMU initialized");
 }
 
 bool HalTiltSensor::wake() {
@@ -62,22 +73,25 @@ bool HalTiltSensor::deepSleep() {
   return true;
 }
 
-void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const bool inReader) {
+void HalTiltSensor::update(const uint8_t enabled, const uint8_t direction, const uint8_t orientation,
+                           const bool inReader, const uint8_t sensitivity) {
   if (!_available) {
     return;
   }
 
-  // State machine: wake up or sleep based on the enabled flag
-  if ((mode != CrossPointTiltPageTurn::TILT_OFF) && !_isAwake) {
+  const bool shouldBeAwake = (enabled != CrossPointTiltPageTurn::TILT_OFF) && inReader;
+
+  // State machine: keep the sensor awake only while tilt is enabled in a reader.
+  if (shouldBeAwake && !_isAwake) {
     _isAwake = wake();
     return;
-  } else if ((mode == CrossPointTiltPageTurn::TILT_OFF) && _isAwake) {
+  } else if (!shouldBeAwake && _isAwake) {
     _isAwake = !deepSleep();
     return;
   }
 
-  // If disabled, skip the rest of the polling logic and avoid unnecessary I2C traffic in non-reader activities
-  if ((mode == CrossPointTiltPageTurn::TILT_OFF) || !inReader) {
+  // If disabled or outside a reader, skip polling and avoid unnecessary I2C traffic.
+  if (!shouldBeAwake) {
     return;
   }
 
@@ -97,26 +111,39 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
     return;
   }
 
-  // Map the gyro axis to left/right tilt based on reader orientation.
+  // Map the gyro axis to the selected gesture based on reader orientation.
   // On the X3 PCB: X axis = left/right in portrait, Y axis = left/right in landscape.
+  const bool forwardBack = direction == CrossPointTiltPageTurnDirection::TILT_FORWARD_BACK ||
+                           direction == CrossPointTiltPageTurnDirection::TILT_FORWARD_BACK_INVERTED;
+  const bool inverted = direction == CrossPointTiltPageTurnDirection::TILT_LEFT_RIGHT ||
+                        direction == CrossPointTiltPageTurnDirection::TILT_FORWARD_BACK_INVERTED;
   float tiltAxis;
   switch (orientation) {
     case CrossPointOrientation::PORTRAIT:
-      tiltAxis = mode == CrossPointTiltPageTurn::TILT_INVERTED ? -gx : gx;
+      tiltAxis = forwardBack ? gy : gx;
       break;
     case CrossPointOrientation::INVERTED:
-      tiltAxis = mode == CrossPointTiltPageTurn::TILT_INVERTED ? gx : -gx;
+      tiltAxis = forwardBack ? -gy : -gx;
       break;
     case CrossPointOrientation::LANDSCAPE_CW:
-      tiltAxis = mode == CrossPointTiltPageTurn::TILT_INVERTED ? gy : -gy;
+      tiltAxis = forwardBack ? gx : -gy;
       break;
     case CrossPointOrientation::LANDSCAPE_CCW:
-      tiltAxis = mode == CrossPointTiltPageTurn::TILT_INVERTED ? -gy : gy;
+      tiltAxis = forwardBack ? -gx : gy;
       break;
     default:
-      tiltAxis = gx;
+      tiltAxis = forwardBack ? gy : gx;
       break;
   }
+  if (inverted) {
+    tiltAxis = -tiltAxis;
+  }
+
+  // Keep Normal's existing board calibration. Low stays below the Sticky's
+  // ±245 dps range; High accepts gentler flicks without changing rearm/cooldown.
+  float rateThreshold = RATE_THRESHOLD_DPS;
+  if (sensitivity == TiltSensitivity::LOW_SENSITIVITY) rateThreshold *= 1.15f;
+  if (sensitivity == TiltSensitivity::HIGH_SENSITIVITY) rateThreshold *= 0.75f;
 
   if (_inTilt) {
     // Wait for device to return to neutral before allowing next trigger
@@ -126,13 +153,13 @@ void HalTiltSensor::update(const uint8_t mode, const uint8_t orientation, const 
   } else {
     // Check for new tilt gesture (with cooldown)
     if ((now - _lastTiltMs) >= COOLDOWN_MS) {
-      if (tiltAxis > RATE_THRESHOLD_DPS) {
+      if (tiltAxis > rateThreshold) {
         _tiltForwardEvent = true;
         _hadActivity = true;
         _inTilt = true;
         _lastTiltMs = now;
         LOG_INF("GYR", "Forward Trigger=(%.1f) dps", tiltAxis);
-      } else if (tiltAxis < -RATE_THRESHOLD_DPS) {
+      } else if (tiltAxis < -rateThreshold) {
         _tiltBackEvent = true;
         _hadActivity = true;
         _inTilt = true;

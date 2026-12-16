@@ -1,6 +1,7 @@
 add_executable(DifferentialRoundingTest
   DifferentialRoundingTest.cpp
   ${REPO_ROOT}/lib/EpdFont/EpdFont.cpp
+  ${REPO_ROOT}/lib/EpdFont/EpdFontFamily.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
 )
 
@@ -14,4 +15,5 @@ target_link_libraries(DifferentialRoundingTest PRIVATE
   GTest::gtest_main
 )
 
-gtest_discover_tests(DifferentialRoundingTest)
+# This executable uses its own assertion runner, not GoogleTest registration.
+add_test(NAME differential_rounding COMMAND DifferentialRoundingTest)

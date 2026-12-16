@@ -12,33 +12,39 @@
 #include "lib/Epub/Epub/hyphenation/Hyphenator.h"
 #include "lib/Epub/Epub/hyphenation/LanguageHyphenator.h"
 #include "lib/Epub/Epub/hyphenation/LanguageRegistry.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-de.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-es.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-fr.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-it.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-pl.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-pt.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-ru.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-sv.trie.h"
+#include "lib/Epub/Epub/hyphenation/generated/hyph-uk.trie.h"
 
 #ifndef HYPHENATION_RESOURCES_DIR
 #error "HYPHENATION_RESOURCES_DIR must be defined by the build system"
 #endif
 
-TEST(HyphenationResources, ThaiEmergencyWrappingPreservesClustersWithoutHyphens) {
-  Hyphenator::setPreferredLanguage("th");
-  for (const std::string word : {"เมื่อเช้านี้ฉันได้อ่านหนังสือที่บ้านแล้วจึงไปเที่ยวกับเพื่อน", "ก่อน‘เมื่อเช้านี้ฉันได้อ่านหนังสือที่บ้าน’แล้ว"}) {
-    const auto points = Hyphenator::breakOffsets(word, true);
-    ASSERT_FALSE(points.empty());
-    for (const auto& point : points) {
-      const auto* start = reinterpret_cast<const uint8_t*>(word.c_str());
-      const auto* cursor = start;
-      uint32_t left = 0;
-      while (cursor < start + point.byteOffset) left = utf8NextCodepoint(&cursor);
-      ASSERT_EQ(cursor, start + point.byteOffset);
-      const uint32_t right = utf8NextCodepoint(&cursor);
-      EXPECT_FALSE(right == 0x0e31 || right == 0x0e33 || (right >= 0x0e34 && right <= 0x0e3a) ||
-                   (right >= 0x0e47 && right <= 0x0e4e));
-      EXPECT_FALSE(left >= 0x0e40 && left <= 0x0e44);
-      EXPECT_FALSE(point.requiresInsertedHyphen);
+namespace {
+
+bool testPackLookup(const char* code, ExternalHyphenationPatterns& out) {
+  struct Pack {
+    const char* code;
+    const SerializedHyphenationPatterns* patterns;
+  };
+  static constexpr Pack packs[] = {{"de", &de_patterns}, {"es", &es_patterns}, {"fr", &fr_patterns},
+                                   {"it", &it_patterns}, {"pl", &pl_patterns}, {"pt", &pt_patterns},
+                                   {"ru", &ru_patterns}, {"sv", &sv_patterns}, {"uk", &uk_patterns}};
+  for (const auto& pack : packs) {
+    if (std::string(code) == pack.code) {
+      out.patterns = *pack.patterns;
+      out.identity = 2;
+      return true;
     }
   }
-  Hyphenator::setPreferredLanguage("");
+  return false;
 }
-
-namespace {
 
 struct TestCase {
   std::string word;
@@ -202,6 +208,7 @@ EvaluationResult evaluateWord(const TestCase& testCase, const std::vector<size_t
 // is at or above `minF1Percent`. Thresholds are set ~1pp below measured
 // baselines so unrelated tweaks don't fail CI but real regressions still trip.
 void runLanguageEval(const char* langName, const char* primaryTag, const char* resourceFile, double minF1Percent) {
+  setExternalHyphenationLookup(testPackLookup);
   const auto* hyphenator = getLanguageHyphenatorForPrimaryTag(primaryTag);
   ASSERT_NE(hyphenator, nullptr) << "No hyphenator registered for tag: " << primaryTag;
 
@@ -247,97 +254,49 @@ void runLanguageEval(const char* langName, const char* primaryTag, const char* r
 }  // namespace
 
 TEST(HyphenationEval, English) { runLanguageEval("english", "en", "english_hyphenation_tests.txt", 98.10); }
+TEST(HyphenationEval, French) { runLanguageEval("french", "fr", "french_hyphenation_tests.txt", 99.00); }
+TEST(HyphenationEval, German) { runLanguageEval("german", "de", "german_hyphenation_tests.txt", 96.73); }
+TEST(HyphenationEval, Russian) { runLanguageEval("russian", "ru", "russian_hyphenation_tests.txt", 96.22); }
 TEST(HyphenationEval, Spanish) { runLanguageEval("spanish", "es", "spanish_hyphenation_tests.txt", 98.02); }
+TEST(HyphenationEval, Italian) { runLanguageEval("italian", "it", "italian_hyphenation_tests.txt", 98.99); }
+TEST(HyphenationEval, Polish) { runLanguageEval("polish", "pl", "polish_hyphenation_tests.txt", 98.92); }
+TEST(HyphenationEval, Portuguese) { runLanguageEval("portuguese", "pt", "portuguese_hyphenation_tests.txt", 99.00); }
+TEST(HyphenationEval, Swedish) { runLanguageEval("swedish", "sv", "swedish_hyphenation_tests.txt", 94.01); }
 
-TEST(HyphenationResources, OnlyEnglishAndSpanishPatterns) {
-  EXPECT_EQ(getLanguageEntries().size, 2u);
-  EXPECT_NE(getLanguageHyphenatorForPrimaryTag("en"), nullptr);
-  EXPECT_NE(getLanguageHyphenatorForPrimaryTag("es"), nullptr);
-  for (const char* tag : {"de", "fi", "fr", "it", "pl", "pt", "ru", "sv", "uk"}) {
-    EXPECT_EQ(getLanguageHyphenatorForPrimaryTag(tag), nullptr) << tag;
-  }
-}
-
-TEST(HyphenationResources, RegionalAndThreeLetterTagsKeepPatterns) {
-  for (const char* tag : {"en-US", "ENG", "es_ES", "SPA"}) {
-    Hyphenator::setPreferredLanguage(tag);
-    EXPECT_FALSE(Hyphenator::breakOffsets("extraordinario", false).empty()) << tag;
-  }
-  Hyphenator::setPreferredLanguage("");
-}
-
-TEST(HyphenationResources, UnsupportedLanguageClearsPreviousPatternsAndStillWraps) {
-  Hyphenator::setPreferredLanguage("en");
-  ASSERT_FALSE(Hyphenator::breakOffsets("extraordinario", false).empty());
+TEST(HyphenationPacks, MissingPackPreservesExplicitAndOverflowBreaks) {
+  setExternalHyphenationLookup(nullptr);
   Hyphenator::setPreferredLanguage("de-DE");
-  EXPECT_TRUE(Hyphenator::breakOffsets("extraordinario", false).empty());
-  EXPECT_FALSE(Hyphenator::breakOffsets("extraordinario", true).empty());
-  const auto hard = Hyphenator::breakOffsets("vor-lesen", false);
-  ASSERT_EQ(hard.size(), 1u);
-  EXPECT_EQ(hard[0].byteOffset, 4u);
-  EXPECT_FALSE(hard[0].requiresInsertedHyphen);
-  const auto soft = Hyphenator::breakOffsets("vor\u00ADlesen", false);
-  ASSERT_EQ(soft.size(), 1u);
-  EXPECT_EQ(soft[0].byteOffset, 5u);
+  EXPECT_TRUE(Hyphenator::breakOffsets("Satellitensystems", false).empty());
+  auto explicitBreaks = Hyphenator::breakOffsets("US-Satellitensystems", false);
+  ASSERT_EQ(explicitBreaks.size(), 1U);
+  EXPECT_EQ(explicitBreaks[0].byteOffset, 3U);
+  EXPECT_FALSE(explicitBreaks[0].requiresInsertedHyphen);
+  auto soft = Hyphenator::breakOffsets("extra\xc2\xadordinary", false);
+  ASSERT_EQ(soft.size(), 1U);
+  EXPECT_EQ(soft[0].byteOffset, 7U);
   EXPECT_TRUE(soft[0].requiresInsertedHyphen);
-  Hyphenator::setPreferredLanguage("");
+  EXPECT_FALSE(Hyphenator::breakOffsets("Satellitensystems", true).empty());
+  EXPECT_EQ(Hyphenator::patternIdentity("de"), 0U);
+  EXPECT_NE(Hyphenator::patternIdentity("en-US"), 0U);
 }
 
-TEST(HyphenationResources, UnsupportedApostropheWordsKeepEmergencySegmentBreaks) {
-  for (const char* tag : {"fr-FR", "it-IT"}) {
+TEST(HyphenationPacks, ExternalPatternsFollowBookLanguageAndAliases) {
+  setExternalHyphenationLookup(testPackLookup);
+  for (const auto* tag : {"de-DE", "GER", "deu", "DE_de"}) {
     Hyphenator::setPreferredLanguage(tag);
-    for (const std::string word :
-         {"l'anticonstitutionnellement", "l'internazionalizzazione", "l\u2019internationalisation"}) {
-      EXPECT_TRUE(Hyphenator::breakOffsets(word, false).empty());
-      const auto breaks = Hyphenator::breakOffsets(word, true);
-      ASSERT_FALSE(breaks.empty()) << tag << ": " << word;
-      for (const auto& point : breaks) {
-        EXPECT_GE(point.byteOffset, 4u);
-        ASSERT_LT(point.byteOffset, word.size());
-        EXPECT_NE(static_cast<unsigned char>(word[point.byteOffset]) & 0xC0, 0x80);
-        EXPECT_TRUE(point.requiresInsertedHyphen);
-      }
-    }
+    EXPECT_FALSE(Hyphenator::breakOffsets("Satellitensystems", false).empty()) << tag;
+    EXPECT_EQ(Hyphenator::patternIdentity(tag), 2U);
   }
-  Hyphenator::setPreferredLanguage("");
+  EXPECT_EQ(Hyphenator::patternIdentity("pol"), 2U);
+  EXPECT_EQ(Hyphenator::patternIdentity("unknown"), 0U);
+  EXPECT_EQ(Hyphenator::patternIdentity("d3"), 0U);
+  setExternalHyphenationLookup(nullptr);
+  Hyphenator::setPreferredLanguage("en");
 }
 
-TEST(HyphenationResources, UnsupportedCompoundsKeepEmergencyBreaksBeforeExplicitHyphens) {
-  for (const char* tag : {"de-DE", "fr-FR"}) {
-    Hyphenator::setPreferredLanguage(tag);
-    for (const std::string word : {"Datenschutzgrund\u00ADverordnung", "anticonstitutionnellement-quelquechose",
-                                   "l'anticonstitutionnellement-quelquechose"}) {
-      const auto explicitBreaks = Hyphenator::breakOffsets(word, false);
-      ASSERT_FALSE(explicitBreaks.empty());
-      const auto emergency = Hyphenator::breakOffsets(word, true);
-      ASSERT_FALSE(emergency.empty());
-      EXPECT_LT(emergency.front().byteOffset, explicitBreaks.front().byteOffset);
-      for (const auto& original : explicitBreaks) {
-        EXPECT_TRUE(std::any_of(emergency.begin(), emergency.end(), [&](const auto& point) {
-          return point.byteOffset == original.byteOffset &&
-                 point.requiresInsertedHyphen == original.requiresInsertedHyphen;
-        }));
-      }
-    }
-  }
-  Hyphenator::setPreferredLanguage("");
-}
-
-TEST(HyphenationResources, ThaiTokenCapRetainsWholeLastCluster) {
-  std::string text;
-  for (unsigned n = 0; n < 100; ++n) text += "เมื่อเช้านี้กิ่";
-  unsigned checks = 0;
-  for (int length = 190; length <= 200; ++length) {
-    const int cut = utf8SafeReaderTokenPrefix(text.data(), length);
-    EXPECT_GT(cut, 0);
-    EXPECT_LT(cut, length);
-    EXPECT_LE(length - cut, 32);
-    const auto* p = reinterpret_cast<const uint8_t*>(text.data());
-    uint32_t left = 0;
-    while (p < reinterpret_cast<const uint8_t*>(text.data()) + cut) left = utf8NextCodepoint(&p);
-    const uint32_t right = utf8NextCodepoint(&p);
-    EXPECT_TRUE(utf8ThaiBoundaryAllowed(left, right));
-    ++checks;
-  }
-  EXPECT_EQ(checks, 11u);
+TEST(HyphenationPacks, InvalidExternalLevelOffsetsAreRejected) {
+  const uint8_t bytes[] = {0x80, 0x00, 0x01};  // levels before the stripped root prefix
+  SerializedHyphenationPatterns patterns{0, bytes, sizeof(bytes)};
+  LanguageHyphenator hyphenator(patterns, isLatinLetter, toLowerLatin);
+  EXPECT_TRUE(hyphenator.breakIndexes(collectCodepoints("example")).empty());
 }

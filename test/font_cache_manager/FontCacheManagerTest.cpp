@@ -1,23 +1,17 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
-#include <cstring>
 #include <map>
 #include <new>
 
 #include "FontCacheManager.h"
 #include "FontDecompressor.h"
 #include "SdCardFont.h"
-#include "TtfEpdFont.h"
 
 namespace {
 
 bool countHeapAllocations = false;
 size_t heapAllocationCount = 0;
-
-// TTF fonts are PSRAM-gated and stubbed out on the host (see stubs/TtfEpdFont.h);
-// every manager gets an empty map for that slot.
-const std::map<int, TtfEpdFont*> kNoTtfFonts;
 
 const SdCardFont::PrewarmCall* findCall(const SdCardFont& font, const uint8_t styleMask) {
   for (int i = 0; i < font.prewarmCallCount; i++) {
@@ -43,7 +37,7 @@ TEST(FontCacheManagerTest, PrewarmScopeBatchesEachFontAndResolvedStyleSeparately
   SdCardFont fallbackFont;
   const std::map<int, EpdFontFamily> noBuiltinFonts;
   const std::map<int, SdCardFont*> sdFonts{{-17, &readerFont}, {23, &fallbackFont}};
-  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
 
   auto scope = manager.createPrewarmScope();
   manager.recordText("A", -17, EpdFontFamily::REGULAR);
@@ -55,15 +49,31 @@ TEST(FontCacheManagerTest, PrewarmScopeBatchesEachFontAndResolvedStyleSeparately
   const auto* regularCall = findCall(readerFont, 0x01);
   ASSERT_NE(nullptr, regularCall);
   EXPECT_STREQ("A", regularCall->text);
-  EXPECT_FALSE(regularCall->accumulate);
   const auto* boldCall = findCall(readerFont, 0x02);
   ASSERT_NE(nullptr, boldCall);
   EXPECT_STREQ("B", boldCall->text);
-  EXPECT_FALSE(boldCall->accumulate);
 
   ASSERT_EQ(1, fallbackFont.prewarmCallCount);
   EXPECT_STREQ("C", fallbackFont.prewarmCalls[0].text);
   EXPECT_EQ(0x01, fallbackFont.prewarmCalls[0].styleMask);
+}
+
+TEST(FontCacheManagerTest, ReleasesEveryRebuildableFontCacheBeforeMemoryHeavyWork) {
+  SdCardFont readerFont;
+  SdCardFont fallbackFont;
+  FontDecompressor decompressor;
+  const std::map<int, EpdFontFamily> noBuiltinFonts;
+  const std::map<int, SdCardFont*> sdFonts{{-17, &readerFont}, {23, &fallbackFont}};
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
+  manager.setFontDecompressor(&decompressor);
+
+  manager.releaseSdFontCaches();
+
+  EXPECT_EQ(1, decompressor.clearCacheCallCount);
+  EXPECT_EQ(1, readerFont.releaseForLowMemoryCallCount);
+  EXPECT_FALSE(readerFont.lastPreserveAdvanceTable);
+  EXPECT_EQ(1, fallbackFont.releaseForLowMemoryCallCount);
+  EXPECT_FALSE(fallbackFont.lastPreserveAdvanceTable);
 }
 
 TEST(FontCacheManagerTest, PrewarmScopeMergesStylesThatResolveToTheSameSdFontData) {
@@ -71,7 +81,7 @@ TEST(FontCacheManagerTest, PrewarmScopeMergesStylesThatResolveToTheSameSdFontDat
   font.resolvedStyles[EpdFontFamily::BOLD] = EpdFontFamily::REGULAR;
   const std::map<int, EpdFontFamily> noBuiltinFonts;
   const std::map<int, SdCardFont*> sdFonts{{7, &font}};
-  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
 
   auto scope = manager.createPrewarmScope();
   manager.recordText("A", 7, EpdFontFamily::REGULAR);
@@ -90,7 +100,7 @@ TEST(FontCacheManagerTest, PrewarmScopeMergesBuiltInStylesThatShareFontData) {
   const std::map<int, EpdFontFamily> builtinFonts{{5, family}};
   const std::map<int, SdCardFont*> noSdFonts;
   FontDecompressor decompressor;
-  FontCacheManager manager(builtinFonts, noSdFonts, kNoTtfFonts);
+  FontCacheManager manager(builtinFonts, noSdFonts);
   manager.setFontDecompressor(&decompressor);
 
   auto scope = manager.createPrewarmScope();
@@ -112,7 +122,7 @@ TEST(FontCacheManagerTest, PrewarmScopePreservesUniqueMultibyteCodepoints) {
   SdCardFont font;
   const std::map<int, EpdFontFamily> noBuiltinFonts;
   const std::map<int, SdCardFont*> sdFonts{{7, &font}};
-  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
 
   auto scope = manager.createPrewarmScope();
   manager.recordText("\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80\xC3\xA9", 7, EpdFontFamily::REGULAR);
@@ -122,11 +132,25 @@ TEST(FontCacheManagerTest, PrewarmScopePreservesUniqueMultibyteCodepoints) {
   EXPECT_STREQ("\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80", font.prewarmCalls[0].text);
 }
 
+TEST(FontCacheManagerTest, PrewarmScopePreservesSmallCapsConversion) {
+  SdCardFont font;
+  const std::map<int, EpdFontFamily> noBuiltinFonts;
+  const std::map<int, SdCardFont*> sdFonts{{7, &font}};
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
+
+  auto scope = manager.createPrewarmScope();
+  manager.recordText("Small Caps", 7, EpdFontFamily::SMALL_CAPS);
+  scope.endScanAndPrewarm();
+
+  ASSERT_EQ(1, font.prewarmCallCount);
+  EXPECT_STREQ(" ACLMPS", font.prewarmCalls[0].text);
+}
+
 TEST(FontCacheManagerTest, PrewarmScanDoesNotAllocateHeapMemory) {
   SdCardFont font;
   const std::map<int, EpdFontFamily> noBuiltinFonts;
   const std::map<int, SdCardFont*> sdFonts{{7, &font}};
-  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
 
   heapAllocationCount = 0;
   countHeapAllocations = true;
@@ -138,101 +162,73 @@ TEST(FontCacheManagerTest, PrewarmScanDoesNotAllocateHeapMemory) {
   EXPECT_EQ(0U, heapAllocationCount);
 }
 
-TEST(FontCacheManagerTest, IncrementalPrewarmRequestsAccumulation) {
-  SdCardFont font;
+TEST(FontCacheManagerTest, BackgroundReclaimPreservesActiveSdFontAndAliases) {
+  SdCardFont activeFont;
+  SdCardFont inactiveFont;
+  FontDecompressor decompressor;
   const std::map<int, EpdFontFamily> noBuiltinFonts;
-  const std::map<int, SdCardFont*> sdFonts{{7, &font}};
-  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
-  manager.prewarmCache(7, "title", 1);
-  ASSERT_EQ(1, font.prewarmCallCount);
-  EXPECT_TRUE(font.prewarmCalls[0].accumulate);
+  const std::map<int, SdCardFont*> sdFonts{{-17, &activeFont}, {23, &inactiveFont}, {42, &activeFont}};
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
+  manager.setFontDecompressor(&decompressor);
+  countHeapAllocations = true;
+  heapAllocationCount = 0;
+  manager.releaseInactiveSdFontCaches(-17);
+  countHeapAllocations = false;
+  EXPECT_EQ(0U, heapAllocationCount);
+  EXPECT_EQ(1, decompressor.clearCacheCallCount);
+  EXPECT_EQ(0, activeFont.releaseForLowMemoryCallCount);
+  EXPECT_EQ(1, inactiveFont.releaseForLowMemoryCallCount);
+  EXPECT_FALSE(inactiveFont.lastPreserveAdvanceTable);
 }
 
-TEST(FontCacheManagerTest, ReaderScopeAccumulatesSdFontsButTransientScopeReplaces) {
-  SdCardFont font;
+TEST(FontCacheManagerTest, BackgroundReclaimWithBuiltinFontReleasesInactiveSdFonts) {
+  SdCardFont fallbackFont;
   const std::map<int, EpdFontFamily> noBuiltinFonts;
-  const std::map<int, SdCardFont*> sdFonts{{7, &font}};
-  FontCacheManager manager(noBuiltinFonts, sdFonts, kNoTtfFonts);
-  {
-    auto scope = manager.createPrewarmScope(FontCacheManager::ScopeCache::Reader);
-    manager.recordText("AB", 7, EpdFontFamily::BOLD);
-    scope.endScanAndPrewarm();
-  }
-  ASSERT_EQ(1, font.prewarmCallCount);
-  EXPECT_EQ(2, font.prewarmCalls[0].styleMask);
-  EXPECT_TRUE(font.prewarmCalls[0].accumulate);
-  {
-    auto scope = manager.createPrewarmScope();
-    manager.recordText("CD", 7, EpdFontFamily::REGULAR);
-    scope.endScanAndPrewarm();
-  }
-  ASSERT_EQ(2, font.prewarmCallCount);
-  EXPECT_FALSE(font.prewarmCalls[1].accumulate);
-}
-#ifdef FCM_TEST_VECTOR
-TEST(FontCacheManagerTest, ReaderSizedFontsSurviveTransientScopesAndExplicitResetStillClears) {
-  TtfEpdFont reader, transient;
-  reader.readerCached = true;
-  const std::map<int, EpdFontFamily> families;
-  const std::map<int, SdCardFont*> sd;
-  const std::map<int, TtfEpdFont*> vector{{10, &reader}, {20, &transient}};
-  FontCacheManager manager(families, sd, vector);
-  {
-    auto scope = manager.createPrewarmScope();
-    manager.recordText("Reader", 10, EpdFontFamily::REGULAR);
-    scope.endScanAndPrewarm();
-    EXPECT_TRUE(reader.retained);
-    EXPECT_EQ(reader.clears, 0u);
-    EXPECT_EQ(transient.clears, 1u);
-  }
-  EXPECT_EQ(reader.clears, 0u);
-  manager.clearCache();
-  EXPECT_EQ(reader.clears, 1u);
+  const std::map<int, SdCardFont*> sdFonts{{23, &fallbackFont}};
+  FontCacheManager manager(noBuiltinFonts, sdFonts);
+  manager.releaseInactiveSdFontCaches(7);
+  EXPECT_EQ(1, fallbackFont.releaseForLowMemoryCallCount);
 }
 
-TEST(FontCacheManagerTest, SpeculativePrewarmStopsBetweenSmallGlyphBatches) {
-  TtfEpdFont font;
-  const std::map<int, EpdFontFamily> families;
-  const std::map<int, SdCardFont*> sd;
-  const std::map<int, TtfEpdFont*> vector{{10, &font}};
-  FontCacheManager manager(families, sd, vector);
-  unsigned calls = 0;
-  {
-    auto scope = manager.createPrewarmScope(FontCacheManager::ScopeCache::Reader);
-    manager.recordText("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 10, EpdFontFamily::REGULAR);
-    scope.endScanAndPrewarm([](void* ctx) { return ++*static_cast<unsigned*>(ctx) < 3; }, &calls);
-    EXPECT_EQ(font.additions, 1u);
-    EXPECT_EQ(std::strlen(font.prepared), 16u);
-  }
-  EXPECT_EQ(font.additions, 1u);
+TEST(FontCacheManagerTest, NoSlotContentionKeepsLegacyStylePreparationOrder) {
+  EpdFontData regularData{reinterpret_cast<const void*>(1)};
+  EpdFontData boldData{reinterpret_cast<const void*>(1)};
+  const std::map<int, EpdFontFamily> fonts{{5, EpdFontFamily(&regularData, &boldData, nullptr, nullptr)}};
+  const std::map<int, SdCardFont*> sdFonts;
+  FontDecompressor decoder;
+  FontCacheManager manager(fonts, sdFonts);
+  manager.setFontDecompressor(&decoder);
+  auto scope = manager.createPrewarmScope();
+  manager.recordText("AAAAAAAAAA", 5, EpdFontFamily::REGULAR);
+  manager.recordText("B", 5, EpdFontFamily::BOLD);
+  ASSERT_TRUE(scope.endScanAndPrewarm());
+  ASSERT_EQ(decoder.prewarmCallCount, 2);
+  EXPECT_EQ(decoder.prewarmCalls[0].fontData, &boldData);
+  EXPECT_EQ(decoder.prewarmCalls[1].fontData, &regularData);
 }
 
-TEST(FontCacheManagerTest, ThaiClustersSurviveScanDeduplication) {
-  TtfEpdFont font;
-  EpdFontData data;
-  const std::map<int, EpdFontFamily> families{{10, EpdFontFamily(&data, &data, &data, &data)}};
-  const std::map<int, SdCardFont*> sd;
-  const std::map<int, TtfEpdFont*> vector{{10, &font}};
-  FontCacheManager manager(families, sd, vector);
-  auto scope = manager.createPrewarmScope(FontCacheManager::ScopeCache::Reader);
-  manager.recordText("กิ่กิ่", 10, EpdFontFamily::BOLD);
-  scope.endScanAndPrewarm();
-  EXPECT_STREQ(font.prepared, "\xee\x80\x81");
+TEST(FontCacheManagerTest, CompressedContentionPreservesNoncompressedStyleOrder) {
+  EpdFontData data[5];
+  for (auto& face : data) face.groups = reinterpret_cast<const void*>(1);
+  const std::map<int, EpdFontFamily> fonts{{1, EpdFontFamily(&data[0], &data[1], &data[2], &data[3])},
+                                           {2, EpdFontFamily(&data[4], nullptr, nullptr, nullptr)}};
+  SdCardFont sd;
+  const std::map<int, SdCardFont*> sdFonts{{3, &sd}};
+  FontDecompressor decoder;
+  FontCacheManager manager(fonts, sdFonts);
+  manager.setFontDecompressor(&decoder);
+  auto scope = manager.createPrewarmScope();
+  manager.recordText("AAAAAAAAAAAAAAAA", 3, EpdFontFamily::REGULAR);
+  manager.recordText("B", 3, EpdFontFamily::BOLD);
+  manager.recordText("AAAAAAAAAA", 1, EpdFontFamily::REGULAR);
+  manager.recordText("B", 1, EpdFontFamily::BOLD);
+  manager.recordText("C", 1, EpdFontFamily::ITALIC);
+  manager.recordText("D", 1, EpdFontFamily::BOLD_ITALIC);
+  manager.recordText("E", 2, EpdFontFamily::REGULAR);
+  ASSERT_TRUE(scope.endScanAndPrewarm());
+  ASSERT_EQ(sd.prewarmCallCount, 2);
+  EXPECT_EQ(sd.prewarmCalls[0].styleMask, 2);
+  EXPECT_EQ(sd.prewarmCalls[1].styleMask, 1);
+  ASSERT_EQ(decoder.prewarmCallCount, 5);
+  EXPECT_EQ(decoder.prewarmCalls[0].fontData, &data[0]);
 }
-
-TEST(FontCacheManagerTest, ReaderPrewarmsOnlyRequestedVectorStylesAtEachSize) {
-  TtfEpdFont body, heading;
-  const std::map<int, EpdFontFamily> builtin;
-  const std::map<int, SdCardFont*> sd;
-  const std::map<int, TtfEpdFont*> vector{{10, &body}, {20, &heading}};
-  FontCacheManager manager(builtin, sd, vector);
-  auto scope = manager.createPrewarmScope(FontCacheManager::ScopeCache::Reader);
-  manager.recordText("body", 10, EpdFontFamily::ITALIC);
-  manager.recordText("Heading", 20, EpdFontFamily::BOLD);
-  scope.endScanAndPrewarm();
-  EXPECT_EQ(body.mask, 4);
-  EXPECT_EQ(heading.mask, 2);
-  EXPECT_TRUE(body.retained);
-  EXPECT_TRUE(heading.retained);
-}
-#endif

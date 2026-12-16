@@ -25,7 +25,6 @@ class CatalogActivity : public UiListActivity {
   };
 
   void onEnter() override;
-  bool allowsRemoteControl() const override { return false; }
   void onExit() override;
 
  protected:
@@ -44,7 +43,6 @@ class CatalogActivity : public UiListActivity {
   virtual void performSearch(const std::string& query) = 0;
   virtual void downloadFinished(bool cancelled) = 0;
   virtual void wifiSelectionCancelled();
-  virtual std::string searchPrefill() const { return {}; }
 
   bool handleCustomInput() override;
   void navigateButtons() override;
@@ -65,14 +63,16 @@ class CatalogActivity : public UiListActivity {
   void finishDownload(HttpDownloader::DownloadError result);
   HttpDownloader::DownloadError downloadFile(const std::string& url, const std::string& dest,
                                              const std::string& user = {}, const std::string& password = {},
-                                             const std::vector<HttpDownloader::Header>& headers = {});
+                                             const std::vector<HttpDownloader::Header>& headers = {},
+                                             HttpDownloader::Transport transport = HttpDownloader::Transport::WOLFSSL);
+  void onDownloadProgress(size_t downloaded, size_t total);
   void screenHeader(UiScreen& screen, const char* title);
-  bool buildStatusScreen(UiScreen& screen, bool boldError = true);
+  bool buildStatusScreen(UiScreen& screen, bool boldError = true, bool showDownloadTotal = false);
 
  private:
   static void onSearchEvent(const freeink::ui::ActionEvent&, void* user);
   static void onCancelEvent(const freeink::ui::ActionEvent&, void* user);
-  void onDownloadProgress(size_t downloaded, size_t total);
+
   // Download input consumes home gestures before ActivityManager sees them.
   bool goHomeAfterCancel = false;
   bool searchPending = false;  // NavPrevious pressed on a searchable top row

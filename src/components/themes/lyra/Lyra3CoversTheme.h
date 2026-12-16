@@ -9,8 +9,11 @@ class GfxRenderer;
 namespace Lyra3CoversMetrics {
 constexpr ThemeMetrics values = [] {
   ThemeMetrics v = LyraMetrics::values;
+  v.menuRowHeight = 46;
   v.homeCoverTileHeight = 300;
   v.homeRecentBooksCount = 3;
+  v.keyboardKeyHeight = 56;
+  v.keyboardCenteredText = true;
   return v;
 }();
 }  // namespace Lyra3CoversMetrics
@@ -18,7 +21,8 @@ constexpr ThemeMetrics values = [] {
 class Lyra3CoversTheme : public LyraTheme {
  public:
   void drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
-                           const int selectorIndex, bool& coverRendered, bool& coverBufferStored, bool& bufferRestored,
-                           std::function<bool()> storeCoverBuffer) const override;
-  int homeCoverThumbHeight(const GfxRenderer& renderer) const override;
+                           int selectorIndex, bool& coverRendered, bool& coverBufferStored, bool& bufferRestored,
+                           const std::function<bool()>& storeCoverBuffer, const BookReadingStats* stats = nullptr,
+                           float progressPercent = -1.0f, const GlobalReadingStats* globalStats = nullptr,
+                           const char* currentChapterTitle = nullptr) const override;
 };

@@ -4,6 +4,7 @@
 #include <XmlParserUtils.h>
 
 #include <climits>
+#include <cstring>
 
 // Stream only the algorithm attributes; resource names stay in the ZIP.
 class EncryptionManifestProbe : public Print {
@@ -34,11 +35,17 @@ class EncryptionManifestProbe : public Print {
   XML_Parser parser = nullptr;
   bool aes128 = false;
 
+  static bool xmlLocalNameEquals(const char* name, const char* local) {
+    const char* colon = std::strrchr(name, ':');
+    return std::strcmp(colon ? colon + 1 : name, local) == 0;
+  }
+
   static void XMLCALL onStartElement(void* context, const XML_Char* name, const XML_Char** attributes) {
     if (!xmlLocalNameEquals(name, "EncryptionMethod")) return;
     for (size_t i = 0; attributes[i]; i += 2) {
       // Match the SDK's supported algorithm; it validates resource references.
-      if (xmlLocalNameEquals(attributes[i], "Algorithm") && std::strstr(attributes[i + 1], "aes128-cbc")) {
+      if (xmlLocalNameEquals(attributes[i], "Algorithm") &&
+          (std::strstr(attributes[i + 1], "aes128-cbc") || std::strstr(attributes[i + 1], "aes256-cbc"))) {
         static_cast<EncryptionManifestProbe*>(context)->aes128 = true;
       }
     }

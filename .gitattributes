@@ -1,2 +1,6 @@
-# Keep dependency patches applicable to LF archive sources on every host.
-scripts/sdfat_patches/*.patch text eol=lf
+.github/workflows/*.lock.yml linguist-generated=true
+
+# Preserve the original dictionary sources, including upstream whitespace.
+assets/hyphenation/patterns/*.tex -text -whitespace
+assets/hyphenation-extra/patterns/*.tex -text -whitespace
+assets/hyphenation-extra/licenses/*.txt -text -whitespace

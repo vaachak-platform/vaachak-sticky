@@ -2,27 +2,25 @@
 #include "EpdFontData.h"
 
 class EpdFont {
- public:
-  // Baseline coordinates: positive Y is above the baseline.
   void getTextBounds(const char* string, int startX, int startY, int* minX, int* minY, int* maxX, int* maxY) const;
 
+ public:
   const EpdFontData* data;
   explicit EpdFont(const EpdFontData* data) : data(data) {}
   ~EpdFont() = default;
   void getTextDimensions(const char* string, int* w, int* h) const;
 
+  // Changes when an on-demand/scalable lookup returns no metadata. A render
+  // bounds collector must stay conservative if a failed lookup could recover.
+  static uint32_t glyphLookupFailureCount();
+  const EpdGlyph* findGlyph(uint32_t cp) const;
   const EpdGlyph* getGlyph(uint32_t cp) const;
-
-  /// Like getGlyph(), but supplies metrics for missing synthetic symbols.
-  /// When the returned pointer is &solidFallback, paint syntheticGlyph::ink();
-  /// it has no font bitmap. The caller owns the fallback storage.
-  const EpdGlyph* getGlyphMetrics(uint32_t cp, EpdGlyph& solidFallback) const;
 
   /// Returns true if this font covers `cp`: either via its in-RAM interval
   /// table or, for SD card fonts, via the coverageHandler that consults the
   /// full RAM-resident coverage index. Unlike getGlyph(), it never performs
   /// storage I/O and never falls back to the replacement glyph — it reports
-  /// only what this font can render. Used by the UI script fallback to
+  /// only what this font can render. Used by the CJK UI font fallback to
   /// decide whether a string needs to be routed to another font.
   bool hasCodepoint(uint32_t cp) const;
 

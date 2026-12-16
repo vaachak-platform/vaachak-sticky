@@ -1,44 +1,48 @@
 #include "BmpViewerActivity.h"
 
 #include <Bitmap.h>
-#include <ContentVisibility.h>
-#include <Epub/converters/JpegToFramebufferConverter.h>
-#include <Epub/converters/PngToFramebufferConverter.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
-#include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
-#include <KOReaderDocumentId.h>
 #include <Memory.h>
+#include <SdCardFontSystem.h>
 
 #include <algorithm>
-#include <ctime>
 
 #include "CrossPointSettings.h"
-#include "apps_local/reading/ReadingStatsStore.h"
+#include "CrossPointState.h"
+#include "Epub/converters/PngToFramebufferConverter.h"
+#include "ImageViewerGrayscale.h"
+#include "activities/boot_sleep/ImageFolderIndex.h"
+#include "activities/home/BookActions.h"
+#include "activities/home/FileBrowserActionActivity.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
 namespace {
-constexpr char CUSTOM_SLEEP_ROOT_BMP[] = "/sleep.bmp";
-constexpr char CUSTOM_SLEEP_TMP_BMP[] = "/sleep.bmp.tmp";
-constexpr char JPEG_SLEEP_TMP_PXC[] = "/sleep.bmp.pxc.tmp";
-constexpr char TRANSPARENT_SLEEP_ROOT_BMP[] = "/sleep-overlay.bmp";
-constexpr char TRANSPARENT_SLEEP_ROOT_PNG[] = "/sleep-overlay.png";
-constexpr size_t COPY_BUFFER_SIZE = 2048;
-constexpr uint8_t GRAYSCALE_PALETTE[] = {0, 0, 0, 0, 85, 85, 85, 0, 170, 170, 170, 0, 255, 255, 255, 0};
 
-RenderConfig fitImage(const ImageDimensions& dimensions, const GfxRenderer& renderer) {
-  const float scale = std::min({static_cast<float>(renderer.getScreenWidth()) / dimensions.width,
-                                static_cast<float>(renderer.getScreenHeight()) / dimensions.height, 1.0f});
-  const int width = std::max(1, std::min(renderer.getScreenWidth(), static_cast<int>(dimensions.width * scale)));
-  const int height = std::max(1, std::min(renderer.getScreenHeight(), static_cast<int>(dimensions.height * scale)));
-  RenderConfig config{(renderer.getScreenWidth() - width) / 2, (renderer.getScreenHeight() - height) / 2, width,
-                      height};
-  config.useExactDimensions = true;
-  return config;
+bool isViewableImageFile(const std::string& filename) {
+  return FsHelpers::hasBmpExtension(filename) || FsHelpers::hasPngExtension(filename);
 }
+
+bool isMacOSSidecarFile(const std::string& filename) { return filename.rfind("._", 0) == 0; }
+
+std::string imageDisplayName(const std::string& path) {
+  const size_t filenameStart = path.find_last_of('/') + 1;
+  const size_t extensionStart = path.find_last_of('.');
+  return path.substr(filenameStart, extensionStart - filenameStart);
+}
+
+void drawImageError(GfxRenderer& renderer, const MappedInputManager& mappedInput, const char* message) {
+  renderer.clearScreen();
+  renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2, message);
+  const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+}
+
 }  // namespace
 
 BmpViewerActivity::BmpViewerActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string path)
@@ -60,26 +64,13 @@ void BmpViewerActivity::loadSiblingImages() {
     return;
   }
 
-  const auto name = makeUniqueNoThrow<char[]>(500);
-  if (!name) {
-    LOG_ERR("BMP", "OOM: sibling filename buffer");
-    return;
-  }
-  size_t imageCount = 0;
-  for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
-    if (file.isDirectory()) continue;
-    file.getName(name.get(), 500);
-    if (name[0] != '.' && FsHelpers::hasImageExtension(std::string_view{name.get()})) ++imageCount;
-  }
-  dir.rewindDirectory();
-  siblingImages.reserve(imageCount);
-
+  char name[500];
   for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
     if (!file.isDirectory()) {
-      file.getName(name.get(), 500);
-      if (name[0] != '.') {
-        std::string fname(name.get());
-        if (FsHelpers::hasImageExtension(fname)) {
+      file.getName(name, sizeof(name));
+      if (name[0] != '.' && !isMacOSSidecarFile(name)) {
+        std::string fname(name);
+        if (isViewableImageFile(fname)) {
           siblingImages.push_back(fname);
         }
       }
@@ -90,106 +81,107 @@ void BmpViewerActivity::loadSiblingImages() {
 
   FsHelpers::sortFileList(siblingImages);
 
-  const auto image = std::find(siblingImages.begin(), siblingImages.end(), fileName);
-  if (image != siblingImages.end()) {
-    currentImageIndex = static_cast<int>(image - siblingImages.begin());
-  }
-}
-
-bool BmpViewerActivity::canSetSleepCover() const {
-  return FsHelpers::hasBmpExtension(filePath) || FsHelpers::hasJpgExtension(filePath) ||
-         (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
-          FsHelpers::hasPngExtension(filePath));
-}
-
-bool BmpViewerActivity::renderImage() {
-  const bool jpeg = FsHelpers::hasJpgExtension(filePath);
-  JpegToFramebufferConverter jpegDecoder;
-  PngToFramebufferConverter pngDecoder;
-  ImageToFramebufferDecoder& decoder =
-      jpeg ? static_cast<ImageToFramebufferDecoder&>(jpegDecoder) : static_cast<ImageToFramebufferDecoder&>(pngDecoder);
-  ImageDimensions dimensions;
-  if (!decoder.getDimensions(filePath, dimensions)) return false;
-  if (dimensions.width <= 0 || dimensions.height <= 0) return false;
-
-  const auto config = fitImage(dimensions, renderer);
-  const bool hasPrevious = siblingImages.size() > 1 && currentImageIndex > 0;
-  const bool hasNext = siblingImages.size() > 1 && currentImageIndex != -1 &&
-                       currentImageIndex < static_cast<int>(siblingImages.size()) - 1;
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), canSetSleepCover() ? tr(STR_SET_SLEEP_COVER) : "",
-                                            hasPrevious ? "<" : "", hasNext ? ">" : "");
-  const auto drawImage = [&]() {
-    if (!decoder.decodeToFramebuffer(filePath, renderer, config)) return false;
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    return true;
-  };
-
-  if (!drawImage()) return false;
-  if (!jpeg) {
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-    return true;
-  }
-
-  const bool absolute = renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
-  if (absolute && !renderer.displayGrayscaleBase(HalDisplay::GrayscaleMode::Absolute)) return false;
-  if (!absolute) renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
-  bool ready = true;
-  // ponytail: decode each plane; add a pixel cache if large-image latency needs it.
-  for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
-    renderer.clearScreen(absolute ? 0xFF : 0x00);
-    renderer.setRenderMode(mode);
-    if (!drawImage()) {
-      ready = false;
+  for (size_t i = 0; i < siblingImages.size(); ++i) {
+    if (siblingImages[i] == fileName) {
+      currentImageIndex = static_cast<int>(i);
       break;
     }
-    if (mode == GfxRenderer::GRAYSCALE_LSB) {
-      renderer.copyGrayscaleLsbBuffers();
-    } else {
-      renderer.copyGrayscaleMsbBuffers();
-    }
   }
-  if (ready) renderer.displayGrayBuffer();
+}
 
-  renderer.setRenderMode(GfxRenderer::BW);
-  renderer.clearScreen();
-  if (!drawImage()) ready = false;
-  renderer.cleanupGrayscaleWithFrameBuffer();
-  return ready;
+bool BmpViewerActivity::renderPngImage() {
+  ImageDimensions dims;
+  if (!PngToFramebufferConverter::getDimensionsStatic(filePath, dims)) {
+    drawImageError(renderer, mappedInput, "Invalid PNG File");
+    return false;
+  }
+
+  const auto pageWidth = renderer.getScreenWidth();
+  const auto pageHeight = renderer.getScreenHeight();
+  float scale = 1.0f;
+  if (dims.width > pageWidth || dims.height > pageHeight) {
+    const float scaleX = static_cast<float>(pageWidth) / static_cast<float>(dims.width);
+    const float scaleY = static_cast<float>(pageHeight) / static_cast<float>(dims.height);
+    scale = std::min(scaleX, scaleY);
+  }
+
+  const int drawWidth = std::max(1, static_cast<int>(static_cast<float>(dims.width) * scale));
+  const int drawHeight = std::max(1, static_cast<int>(static_cast<float>(dims.height) * scale));
+  const int x = (pageWidth - drawWidth) / 2;
+  const int y = (pageHeight - drawHeight) / 2;
+
+  RenderConfig config;
+  config.x = x;
+  config.y = y;
+  config.maxWidth = drawWidth;
+  config.maxHeight = drawHeight;
+  config.useGrayscale = true;
+  config.useDithering = true;
+  config.performanceMode = false;
+  config.useExactDimensions = true;
+
+  bool hasPrevious = (siblingImages.size() > 1 && currentImageIndex > 0);
+  bool hasNext = (siblingImages.size() > 1 && currentImageIndex != -1 &&
+                  currentImageIndex < static_cast<int>(siblingImages.size()) - 1);
+
+  const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_SET_SLEEP_COVER),
+                                            (hasPrevious ? "<" : nullptr), (hasNext ? ">" : nullptr));
+  PngToFramebufferConverter converter;
+  const bool success = renderImageViewerGrayscale(renderer, [&](bool grayscale, bool completeFrame) {
+    config.useGrayscale = grayscale;
+    if (!converter.decodeToFramebuffer(filePath, renderer, config)) return false;
+    if (renderer.getRenderMode() == GfxRenderer::BW) renderer.preserveImagePolarity(x, y, drawWidth, drawHeight);
+    if (completeFrame) GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    return true;
+  });
+  if (!success) {
+    renderer.setRenderMode(GfxRenderer::BW);
+    drawImageError(renderer, mappedInput, "Invalid PNG File");
+    return false;
+  }
+  return true;
 }
 
 void BmpViewerActivity::onEnter() {
-  flushImageStats();
   Activity::onEnter();
 
   if (siblingImages.empty() && !filePath.empty()) {
     loadSiblingImages();
   }
+  requestImageRedraw();
+}
+
+void BmpViewerActivity::requestImageRedraw() {
+  needsImageRedraw.store(true, std::memory_order_release);
+  requestUpdate();
+}
+
+void BmpViewerActivity::onFrontlightPanelClosed() {
+  // The drop-down panel drew over the top of the image in the shared framebuffer.
+  requestImageRedraw();
+}
+
+void BmpViewerActivity::render(RenderLock&&) {
+  if (!needsImageRedraw.exchange(false, std::memory_order_acq_rel)) return;
+  drawImage();
+}
+
+void BmpViewerActivity::drawImage() {
+  HalFile file;
 
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
-  Rect popupRect = GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
+  Rect popupRect = GUI.drawPopup(renderer, tr(STR_LOADING));
   GUI.fillPopupProgress(renderer, popupRect, 20);  // Initial 20% progress
-  if (FsHelpers::hasPngExtension(filePath) || FsHelpers::hasJpgExtension(filePath)) {
-    renderer.clearScreen();
-    const bool imageReady = renderImage();
-    if (imageReady) beginImageStats();
-    if (!imageReady) {
-      renderer.clearScreen();
-      renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_FILE_OPEN_FAILED));
-      const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
-      GUI.drawButtonHints(renderer, labels.btn1, "", "", "");
-      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-    }
+
+  if (FsHelpers::hasPngExtension(filePath)) {
+    renderPngImage();
     return;
   }
 
-  HalFile file;
-  // 1. Open the BMP file
+  // 1. Open the file
   if (Storage.openFileForRead("BMP", filePath, file)) {
-    Bitmap bitmap(file, true,
-                  renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported() &&
-                      (display.getController() == HalDisplay::Controller::SSD1677 ||
-                       display.getController() == HalDisplay::Controller::SSD2677));
+    Bitmap bitmap(file, true, imageToneProfile(renderer.supportsAbsoluteGrayscale()));
 
     // 2. Parse headers to get dimensions
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
@@ -219,248 +211,240 @@ void BmpViewerActivity::onEnter() {
       bool hasNext = (siblingImages.size() > 1 && currentImageIndex != -1 &&
                       currentImageIndex < static_cast<int>(siblingImages.size()) - 1);
 
-      const auto labels = mappedInput.mapLabels(tr(STR_BACK), canSetSleepCover() ? tr(STR_SET_SLEEP_COVER) : "",
-                                                (hasPrevious ? "<" : ""), (hasNext ? ">" : ""));
+      const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_SET_SLEEP_COVER),
+                                                (hasPrevious ? "<" : nullptr), (hasNext ? ">" : nullptr));
 
       GUI.fillPopupProgress(renderer, popupRect, 50);
 
-      renderer.clearScreen();
-      if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, 0, 0)) {
-        renderer.clearScreen();
-        renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_FILE_OPEN_FAILED));
-        renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-        return;
-      }
-
-      beginImageStats();
-      // Draw UI hints on the base layer
-      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-      if (bitmap.hasGreyscale()) {
-        const bool absolute = renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
-        if (absolute && !renderer.displayGrayscaleBase(HalDisplay::GrayscaleMode::Absolute)) return;
-        if (!absolute) renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
-        bool planesReady = true;
-        for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
-          if (bitmap.rewindToData() != BmpReaderError::Ok) {
-            LOG_ERR("BMP", "Failed to rewind bitmap for grayscale rendering");
-            planesReady = false;
-            break;
-          }
-          renderer.clearScreen(absolute ? 0xFF : 0x00);
-          renderer.setRenderMode(mode);
-          if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, 0, 0)) {
-            planesReady = false;
-            break;
-          }
-          GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-          if (mode == GfxRenderer::GRAYSCALE_LSB) {
-            renderer.copyGrayscaleLsbBuffers();
-          } else {
-            renderer.copyGrayscaleMsbBuffers();
-          }
-        }
-        if (planesReady) renderer.displayGrayBuffer();
-
-        // Rebuild the BW framebuffer for popups and subsequent differential updates.
-        renderer.setRenderMode(GfxRenderer::BW);
-        renderer.clearScreen();
-        if (bitmap.rewindToData() != BmpReaderError::Ok ||
-            !renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, 0, 0)) {
-          LOG_ERR("BMP", "Failed to rewind bitmap to restore the BW framebuffer");
-          renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_FILE_OPEN_FAILED));
-          planesReady = false;
-        }
+      const auto drawFrame = [&]() {
+        if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight)) return false;
         GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-        renderer.cleanupGrayscaleWithFrameBuffer();
-        if (!planesReady) renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-      } else {
+        return true;
+      };
+      renderer.clearScreen();
+      bool success = drawFrame();
+      if (success && bitmap.hasGreyscale() && renderer.supportsAbsoluteGrayscale()) {
+        // Direct is an advertised complete-plane upgrade; rejected starts retain
+        // the established Absolute sequence without guessing a board identity.
+        success = (renderer.supportsDirectGrayscale() && renderer.displayDirectGrayscaleBase()) ||
+                  renderer.displayAbsoluteGrayscaleBase();
+        for (const auto mode : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
+          if (!success) break;
+          success = bitmap.rewindToData() == BmpReaderError::Ok;
+          if (!success) break;
+          renderer.clearScreen();
+          renderer.setRenderMode(mode);
+          success = drawFrame();
+          if (!success) break;
+          if (mode == GfxRenderer::GRAYSCALE_LSB)
+            renderer.copyGrayscaleLsbBuffers();
+          else
+            renderer.copyGrayscaleMsbBuffers();
+        }
+        if (success) renderer.displayGrayBuffer();
+        renderer.setRenderMode(GfxRenderer::BW);
+        // Popups need the original B/W image, not the last gray selector plane.
+        if (success) {
+          renderer.clearScreen();
+          success = bitmap.rewindToData() == BmpReaderError::Ok && drawFrame();
+          if (success) renderer.cleanupGrayscaleWithFrameBuffer();
+        }
+      } else if (success) {
         renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+      }
+      if (!success) {
+        LOG_ERR("BMP", "Failed to render complete BMP image");
+        drawImageError(renderer, mappedInput, tr(STR_FAILED_LOWER));
       }
 
     } else {
       // Handle file parsing error
-      renderer.clearScreen();
-      renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_INVALID_BMP_FILE));
-      const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
-      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+      drawImageError(renderer, mappedInput, "Invalid BMP File");
     }
 
     file.close();
   } else {
     // Handle file open error
-    renderer.clearScreen();
-    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2, tr(STR_FILE_OPEN_FAILED));
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    drawImageError(renderer, mappedInput, "Could not open file");
   }
 }
 
-void BmpViewerActivity::beginImageStats() {
-  if (!(SETTINGS.readingFormats & 32) || content::hiddenContent(filePath)) return;
-  trackedImage.reserve(512);
-  trackedImage = filePath;
-  statsStartedMs = millis();
-  statsEpoch = std::time(nullptr);
-}
-void BmpViewerActivity::flushImageStats() {
-  if (statsEpoch <= 0) return;
-  const auto epoch = statsEpoch;
-  statsEpoch = 0;
-  const uint32_t seconds = std::min<uint32_t>(120, (millis() - statsStartedMs) / 1000);
-  if (seconds < 10 || !(SETTINGS.readingFormats & 32)) return;
-  const auto document = KOReaderDocumentId::calculate(trackedImage);
-  if (document.size() != 32) return;
-  const auto name = FsHelpers::getFileNameWithoutExtension(std::string_view(trackedImage));
-  // Images can contribute viewing time when explicitly enabled, never books.
-  readingstats::recordSession(document.c_str(), name.c_str(), "", epoch, seconds, 1, 0);
-}
 void BmpViewerActivity::onExit() {
-  flushImageStats();
   Activity::onExit();
   renderer.clearScreen();
   renderer.displayBuffer(HalDisplay::HALF_REFRESH);
 }
 
-bool BmpViewerActivity::saveJpegSleepCover() {
-  if (Storage.exists(JPEG_SLEEP_TMP_PXC) && !Storage.remove(JPEG_SLEEP_TMP_PXC)) {
-    LOG_ERR("BMP", "Failed to remove previous sleep image pixels");
-    return false;
+void BmpViewerActivity::confirmSetSleepCover() {
+  std::string subject = imageDisplayName(filePath);
+  if (FsHelpers::hasPngExtension(filePath) && SETTINGS.sleepScreen != CrossPointSettings::OVERLAY &&
+      SETTINGS.sleepScreen != CrossPointSettings::COVER_OVERLAY) {
+    subject += "\n";
+    subject += tr(STR_PIN_PNG_WARNING);
   }
-  bool keepBmpTemp = false;
-  const ScopedCleanup cleanup{[&keepBmpTemp]() {
-    Storage.remove(JPEG_SLEEP_TMP_PXC);
-    if (!keepBmpTemp) Storage.remove(CUSTOM_SLEEP_TMP_BMP);
-  }};
-
-  JpegToFramebufferConverter decoder;
-  ImageDimensions dimensions;
-  if (!decoder.getDimensions(filePath, dimensions)) return false;
-  auto config = fitImage(dimensions, renderer);
-  if (SETTINGS.sleepScreenCoverMode == CrossPointSettings::SLEEP_SCREEN_COVER_MODE::CROP &&
-      (dimensions.width > renderer.getScreenWidth() || dimensions.height > renderer.getScreenHeight())) {
-    const float ratio = static_cast<float>(dimensions.width) / dimensions.height;
-    const float screenRatio = static_cast<float>(renderer.getScreenWidth()) / renderer.getScreenHeight();
-    config.x = config.y = 0;
-    config.maxWidth = renderer.getScreenWidth();
-    config.maxHeight = renderer.getScreenHeight();
-    if (ratio > screenRatio) {
-      config.sourceCropX = 1.0f - screenRatio / ratio;
-    } else {
-      config.sourceCropY = 1.0f - ratio / screenRatio;
-    }
+  auto confirmation =
+      makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_SET_SLEEP_COVER_CONFIRM), subject);
+  if (!confirmation) {
+    LOG_ERR("BmpViewer", "OOM: sleep image confirmation");
+    return;
   }
-  config.cachePath = JPEG_SLEEP_TMP_PXC;
-  renderer.clearScreen();
-  bool cacheWritten;
-  if (!decoder.decodeToFramebuffer(filePath, renderer, config, cacheWritten) || !cacheWritten) {
-    LOG_ERR("BMP", "Failed to decode sleep image pixels");
-    return false;
-  }
-
-  HalFile input, output;
-  if (!Storage.openFileForRead("BMP", JPEG_SLEEP_TMP_PXC, input)) return false;
-  uint16_t width, height;
-  if (input.read(&width, sizeof(width)) != sizeof(width) || input.read(&height, sizeof(height)) != sizeof(height) ||
-      width != config.maxWidth || height != config.maxHeight) {
-    LOG_ERR("BMP", "Invalid sleep image pixels");
-    return false;
-  }
-  const size_t pixelRowBytes = (width + 3) / 4;
-  const size_t bmpRowBytes = (width + 15) / 16 * 4;
-  if (input.size() != 4 + pixelRowBytes * height) {
-    LOG_ERR("BMP", "Incomplete sleep image pixels");
-    return false;
-  }
-  auto row = makeUniqueNoThrow<uint8_t[]>(bmpRowBytes);
-  if (!row) {
-    LOG_ERR("BMP", "OOM: sleep image row");
-    return false;
-  }
-  if (!Storage.openFileForWrite("BMP", CUSTOM_SLEEP_TMP_BMP, output)) return false;
-  BmpHeader header;
-  createBmpHeader(&header, width, height, BmpRowOrder::TopDown);
-  header.infoHeader.biBitCount = 2;
-  header.infoHeader.biClrUsed = header.infoHeader.biClrImportant = 4;
-  header.infoHeader.biSizeImage = bmpRowBytes * height;
-  header.fileHeader.bfOffBits = sizeof(header) - sizeof(header.colors) + sizeof(GRAYSCALE_PALETTE);
-  header.fileHeader.bfSize = header.fileHeader.bfOffBits + header.infoHeader.biSizeImage;
-  if (output.write(&header, sizeof(header) - sizeof(header.colors)) != sizeof(header) - sizeof(header.colors) ||
-      output.write(GRAYSCALE_PALETTE, sizeof(GRAYSCALE_PALETTE)) != sizeof(GRAYSCALE_PALETTE)) {
-    LOG_ERR("BMP", "Failed to write sleep image header");
-    return false;
-  }
-  for (int y = 0; y < height; ++y) {
-    if (input.read(row.get(), pixelRowBytes) != pixelRowBytes || output.write(row.get(), bmpRowBytes) != bmpRowBytes) {
-      LOG_ERR("BMP", "Failed to write sleep image row %d", y);
-      return false;
-    }
-  }
-  if (!output.close()) {
-    LOG_ERR("BMP", "Failed to close sleep image");
-    return false;
-  }
-  if (!Storage.replaceFile(CUSTOM_SLEEP_TMP_BMP, CUSTOM_SLEEP_ROOT_BMP)) {
-    // ponytail: FAT replacement is not atomic; keep the complete temp for recovery.
-    keepBmpTemp = true;
-    LOG_ERR("BMP", "Failed to publish sleep image");
-    return false;
-  }
-  return true;
+  needsImageRedraw.store(true, std::memory_order_release);
+  startActivityForResult(std::move(confirmation), [this](const ActivityResult& result) {
+    if (!result.isCancelled)
+      doSetSleepCover();
+    else
+      requestImageRedraw();
+  });
 }
 
 void BmpViewerActivity::doSetSleepCover() {
-  GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
+  // The popups draw from this task; wait for any image redraw on the render task.
+  RenderLock lock(*this);
+  GUI.drawPopup(renderer, tr(STR_LOADING));
 
-  const bool jpeg = FsHelpers::hasJpgExtension(filePath);
-  const bool transparentMode =
-      !jpeg && SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM;
-  if (!canSetSleepCover()) return;
+  APP_STATE.favoriteSleepImagePath = filePath;
+  if (APP_STATE.saveToFile()) {
+    LOG_INF("BmpViewer", "Pinned favorite sleep image: %s", filePath.c_str());
 
-  const char* destination =
-      transparentMode ? (FsHelpers::hasPngExtension(filePath) ? TRANSPARENT_SLEEP_ROOT_PNG : TRANSPARENT_SLEEP_ROOT_BMP)
-                      : CUSTOM_SLEEP_ROOT_BMP;
-  bool success = filePath == destination;
-
-  if (jpeg) {
-    success = saveJpegSleepCover();
-  } else if (!success) {
-    auto buffer = makeUniqueNoThrow<uint8_t[]>(COPY_BUFFER_SIZE);
-    if (!buffer) {
-      LOG_ERR("BMP", "OOM: sleep cover copy buffer");
-    } else {
-      // Copy beside the target and swap in only a complete image, so a failed
-      // copy keeps the previous sleep cover instead of a truncated one.
-      const std::string tmp = std::string(destination) + ".tmp";
-      HalFile inFile, outFile;
-      if (Storage.openFileForRead("BMP", filePath, inFile) && Storage.openFileForWrite("BMP", tmp, outFile)) {
-        int bytesRead;
-        success = true;
-        while ((bytesRead = inFile.read(buffer.get(), COPY_BUFFER_SIZE)) > 0) {
-          if (outFile.write(buffer.get(), static_cast<size_t>(bytesRead)) != static_cast<size_t>(bytesRead)) {
-            success = false;
-            break;
-          }
-        }
-        if (bytesRead < 0) success = false;
-        outFile.close();
-        success = success && Storage.replaceFile(tmp.c_str(), destination);
-        if (!success) Storage.remove(tmp.c_str());
+    // PNG covers render in the overlay sleep modes; other modes silently skip them (see
+    // selectPinnedSleepImage() in SleepActivity.cpp), so switch the setting for the user.
+    if (FsHelpers::hasPngExtension(filePath) &&
+        SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::OVERLAY &&
+        SETTINGS.sleepScreen != CrossPointSettings::COVER_OVERLAY) {
+      SETTINGS.sleepScreen = CrossPointSettings::SLEEP_SCREEN_MODE::OVERLAY;
+      if (SETTINGS.saveToFile()) {
+        LOG_INF("BmpViewer", "Switched sleep wallpaper mode to Page Overlay for PNG cover");
+      } else {
+        LOG_ERR("BmpViewer", "Failed to save sleep wallpaper mode after setting PNG cover");
       }
     }
-  }
 
-  if (success) {
-    if (!transparentMode) SETTINGS.sleepScreen = CrossPointSettings::SLEEP_SCREEN_MODE::CUSTOM;
-    SETTINGS.saveToFile();
     GUI.drawPopup(renderer, tr(STR_DONE));
   } else {
+    LOG_ERR("BmpViewer", "Failed to save favorite sleep image path: %s", filePath.c_str());
     GUI.drawPopup(renderer, tr(STR_FAILED_LOWER));
   }
+  lock.unlock();
 
   delay(1000);
-  onEnter();
+  requestImageRedraw();
+}
+
+void BmpViewerActivity::unpinSleepFavorite() {
+  APP_STATE.favoriteSleepImagePath.clear();
+  if (!APP_STATE.saveToFile()) {
+    LOG_ERR("BmpViewer", "Failed to clear favorite sleep image");
+    return;
+  }
+  LOG_INF("BmpViewer", "Cleared favorite sleep image");
+}
+
+void BmpViewerActivity::pinBootFavorite() {
+  APP_STATE.favoriteBootImagePath = filePath;
+  if (!APP_STATE.saveToFile()) {
+    LOG_ERR("BmpViewer", "Failed to save favorite boot image path: %s", filePath.c_str());
+    return;
+  }
+  LOG_INF("BmpViewer", "Pinned favorite boot image: %s", filePath.c_str());
+}
+
+void BmpViewerActivity::unpinBootFavorite() {
+  APP_STATE.favoriteBootImagePath.clear();
+  if (!APP_STATE.saveToFile()) {
+    LOG_ERR("BmpViewer", "Failed to clear favorite boot image");
+    return;
+  }
+  LOG_INF("BmpViewer", "Cleared favorite boot image");
+}
+
+void BmpViewerActivity::promptDeleteImage() {
+  const std::string path = filePath;
+  needsImageRedraw.store(true, std::memory_order_release);  // the prompt draws over the image
+  startActivityForResult(
+      std::make_unique<ConfirmationActivity>(renderer, mappedInput, BookActions::confirmationHeading(StrId::STR_DELETE),
+                                             imageDisplayName(path)),
+      [this, path](const ActivityResult& result) {
+        if (result.isCancelled) return;
+        if (!Storage.remove(path.c_str())) {
+          LOG_ERR("BmpViewer", "Failed to delete image: %s", path.c_str());
+          return;
+        }
+        ImageFolderIndex::invalidateForPath(path.c_str());
+        sdFontSystem.markRegistryDirtyForPath(path.c_str());
+        if (APP_STATE.favoriteSleepImagePath == path) {
+          unpinSleepFavorite();
+        }
+        if (APP_STATE.favoriteBootImagePath == path) {
+          unpinBootFavorite();
+        }
+        activityManager.goToFileBrowser(path);
+      });
+}
+
+void BmpViewerActivity::showContextMenu() {
+  std::vector<FileBrowserActionActivity::MenuItem> items = BookActions::buildBookActionItems(filePath, false);
+  if (BookActions::canSendNearby(filePath)) {
+    items.push_back({FileBrowserAction::SendNearby, StrId::STR_SEND_NEARBY_BOOK});
+  }
+
+  const bool isPinned = APP_STATE.favoriteSleepImagePath == filePath;
+  items.push_back({isPinned ? FileBrowserAction::UnpinFavorite : FileBrowserAction::PinFavorite,
+                   isPinned ? StrId::STR_UNPIN_AS_FAVORITE : StrId::STR_PIN_AS_FAVORITE});
+
+  if (FsHelpers::hasBmpExtension(filePath)) {
+    const bool isBootPinned = APP_STATE.favoriteBootImagePath == filePath;
+    items.push_back({isBootPinned ? FileBrowserAction::UnpinBootFavorite : FileBrowserAction::PinBootFavorite,
+                     isBootPinned ? StrId::STR_CLEAR_BOOT_SCREEN : StrId::STR_SET_AS_BOOT_SCREEN});
+  }
+
+  needsImageRedraw.store(true, std::memory_order_release);  // the menu draws over the image
+  startActivityForResult(std::make_unique<FileBrowserActionActivity>(renderer, mappedInput, imageDisplayName(filePath),
+                                                                     std::move(items), false, false),
+                         [this](const ActivityResult& result) {
+                           if (result.isCancelled) return;
+
+                           const auto* actionResult = std::get_if<FileBrowserActionResult>(&result.data);
+                           if (actionResult == nullptr) return;
+
+                           switch (static_cast<FileBrowserAction>(actionResult->action)) {
+                             case FileBrowserAction::Delete:
+                               promptDeleteImage();
+                               return;
+                             case FileBrowserAction::SendNearby:
+                               activityManager.goToNearbyBookSend(filePath, false);
+                               return;
+                             case FileBrowserAction::PinFavorite:
+                               confirmSetSleepCover();
+                               return;
+                             case FileBrowserAction::UnpinFavorite:
+                               unpinSleepFavorite();
+                               return;
+                             case FileBrowserAction::PinBootFavorite:
+                               pinBootFavorite();
+                               return;
+                             case FileBrowserAction::UnpinBootFavorite:
+                               unpinBootFavorite();
+                               return;
+                             case FileBrowserAction::DeleteCache:
+                             case FileBrowserAction::ReadingStats:
+                             case FileBrowserAction::ToggleBookStatsTracking:
+                             case FileBrowserAction::SyncProgress:
+                             case FileBrowserAction::UploadFolderProgress:
+                             case FileBrowserAction::SetSleepFolder:
+                             case FileBrowserAction::ClearSleepFolder:
+                             case FileBrowserAction::ToggleCompleted:
+                             case FileBrowserAction::RemoveFromRecents:
+                             case FileBrowserAction::DeleteStats:
+                             case FileBrowserAction::ViewBookmarks:
+                             case FileBrowserAction::ViewClippings:
+                             case FileBrowserAction::DeleteBookmarks:
+                             case FileBrowserAction::DeleteClippings:
+                             case FileBrowserAction::EpubRenderMode:
+                             case FileBrowserAction::ResetReaderSettings:
+                             case FileBrowserAction::Rename:
+                               return;
+                           }
+                         });
 }
 
 void BmpViewerActivity::loop() {
@@ -475,17 +459,36 @@ void BmpViewerActivity::loop() {
     if (siblingImages.size() <= 1 || nextIndex < 0 || nextIndex >= static_cast<int>(siblingImages.size())) {
       return false;
     }
-    currentImageIndex = nextIndex;
     std::string dirPath = FsHelpers::extractFolderPath(filePath);
     if (dirPath.back() != '/') dirPath += "/";
-    filePath = dirPath + siblingImages[currentImageIndex];
-    onEnter();
+    {
+      // render() reads filePath and currentImageIndex on the render task.
+      RenderLock lock(*this);
+      currentImageIndex = nextIndex;
+      filePath = dirPath + siblingImages[currentImageIndex];
+    }
+    requestImageRedraw();
     return true;
   };
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     activityManager.goToFileBrowser(filePath);
     return;
+  }
+
+  if (mappedInput.hasTouchHardware()) {
+    constexpr unsigned long CONTEXT_MENU_HOLD_MS = 1000;
+    int touchX = 0;
+    int touchY = 0;
+    if (mappedInput.isScreenTouchLongPress(touchX, touchY, CONTEXT_MENU_HOLD_MS)) {
+      mappedInput.suppressCurrentTouchContact();
+      showContextMenu();
+      return;
+    }
+    if (mappedInput.wasScreenTapped(touchX, touchY)) {
+      showContextMenu();
+      return;
+    }
   }
 
   const auto swipe = mappedInput.wasSwipe();
@@ -499,7 +502,9 @@ void BmpViewerActivity::loop() {
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    if (canSetSleepCover()) doSetSleepCover();
+    if (isViewableImageFile(filePath)) {
+      confirmSetSleepCover();
+    }
     return;
   }
 

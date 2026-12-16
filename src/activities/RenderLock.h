@@ -9,12 +9,13 @@ class RenderLock {
  public:
   enum class Mode { Blocking, Try };
   explicit RenderLock(Mode mode = Mode::Blocking);
-  explicit RenderLock(Activity&);  // Activity argument retained for compatibility.
+  explicit RenderLock(Activity&, Mode mode = Mode::Blocking);  // Compatibility overload used by activity call sites.
   RenderLock(const RenderLock&) = delete;
   RenderLock& operator=(const RenderLock&) = delete;
   ~RenderLock();
-  bool ownsLock() const { return isLocked; }
   void unlock();
+  bool ownsLock() const { return isLocked; }
   static bool peek();
+  // For helpers reached both inside a render lock and from main-loop shortcuts.
   static bool heldByCurrentTask();
 };

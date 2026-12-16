@@ -1,28 +1,27 @@
 #include "ClockSyncActivity.h"
 
-#include <BoardConfig.h>
-
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <TrustedTime.h>
 #include <WiFi.h>
 
 #include <cstdio>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
-#include "SilentRestart.h"
+#include "SdCardFontSystem.h"
 #include "activities/network/WifiSelectionActivity.h"
-#include "apps_local/ui/PixelMenuTheme.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
-#include "hellosticky/stationery_shell.h"
 #include "fontIds.h"
 
 void ClockSyncActivity::onEnter() {
   Activity::onEnter();
-  state = SYNCING;
+  sdFontSystem.releaseLoadedFont(renderer);
   syncedTime[0] = '\0';
+  state = SYNCING;
 
   if (WiFi.status() == WL_CONNECTED) {
     requestUpdate();
@@ -39,7 +38,7 @@ void ClockSyncActivity::onExit() {
   if (shouldTearDownWifiOnExit && WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
-    silentRestart();
+    WiFi.mode(WIFI_OFF);
   }
 }
 
@@ -69,6 +68,8 @@ void ClockSyncActivity::runSync() {
   }
 
   const bool ok = halClock.syncFromNTP();
+  trustedtime::note();
+  trustedtime::startSync();
   if (!ok) {
     state = FAILED;
     requestUpdate();
@@ -77,11 +78,12 @@ void ClockSyncActivity::runSync() {
 
   // Mark as synced so the auto-sync hook stops firing on future WiFi connects.
   SETTINGS.clockHasBeenSynced = 1;
+  SETTINGS.clockDateHasBeenSynced = 1;
   SETTINGS.saveToFile();
 
   // Read the freshly synced time back for the user-facing confirmation.
   char buf[9];
-  if (halClock.formatTime(buf, sizeof(buf), SETTINGS.clockFormat == 1)) {
+  if (halClock.formatTime(buf, sizeof(buf), SETTINGS.clockUtcOffsetQ, SETTINGS.clockFormat == 1)) {
     snprintf(syncedTime, sizeof(syncedTime), "%s", buf);
   }
   state = SUCCESS;
@@ -97,15 +99,17 @@ void ClockSyncActivity::loop() {
     return;
   }
 
+  if (TouchHeaderBackButton::wasTapped(mappedInput, renderer)) {
+    finish();
+    return;
+  }
+
   int x = 0;
   int y = 0;
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
-      (!BoardConfig::isSticky() && mappedInput.wasScreenTapped(x, y))) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back) || mappedInput.wasScreenTapped(x, y)) {
     finish();
   }
 }
-
-bool ClockSyncActivity::drawsOwnStationeryFrame() const { return BoardConfig::isSticky(); }
 
 void ClockSyncActivity::render(RenderLock&&) {
   const auto& metrics = UITheme::getInstance().getMetrics();
@@ -114,26 +118,24 @@ void ClockSyncActivity::render(RenderLock&&) {
 
   renderer.clearScreen();
 
-  if (BoardConfig::isSticky()) {
-    const bool canLeave = state != SYNCING;
-    hellosticky::stationery::mappedCompactHeader(renderer, tr(STR_CLOCK_SYNC), canLeave ? "‹ Back" : nullptr, canLeave);
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+  if (mappedInput.hasTouchHardware()) {
+    TouchHeaderBackButton::draw(renderer, header, tr(STR_CLOCK_SYNC_NOW), false);
   } else {
-    pixelui::drawHeader(renderer, tr(STR_CLOCK_SYNC), I18N.getLanguage() != Language::EN);
+    GUI.drawHeader(renderer, header, tr(STR_CLOCK_SYNC_NOW));
   }
 
   const int midY = pageHeight / 2;
-  const int hintTop = midY - 20 + renderer.getLineHeight(UI_12_FONT_ID) + metrics.verticalSpacing;
 
   switch (state) {
     case SYNCING:
-      renderer.drawCenteredText(UI_12_FONT_ID, midY, tr(STR_CLOCK_SYNCING));
+      renderer.drawCenteredText(UI_12_FONT_ID, midY, tr(STR_SYNCING_TIME));
       break;
     case SUCCESS: {
-      renderer.drawCenteredText(UI_12_FONT_ID, midY - 20, tr(STR_CLOCK_SYNC_OK), true, EpdFontFamily::BOLD);
+      renderer.drawCenteredText(UI_12_FONT_ID, midY - 20, tr(STR_CLOCK_SYNCED), true, EpdFontFamily::BOLD);
       if (syncedTime[0] != '\0') {
-        // Sized for the label in any language: STR_CURRENT_TIME is 26 bytes in
-        // Russian (UTF-8 Cyrillic is 2 bytes per letter) versus 13 in English,
-        // plus a separator and up to "08:56 PM".
+        // Sized for the longest translated label plus a 12-hour time. UTF-8
+        // translations can use multiple bytes per displayed character.
         char line[64];
         snprintf(line, sizeof(line), "%s %s", tr(STR_CURRENT_TIME), syncedTime);
         renderer.drawCenteredText(UI_10_FONT_ID, midY + 10, line);
@@ -142,28 +144,18 @@ void ClockSyncActivity::render(RenderLock&&) {
     }
     case NO_WIFI:
       renderer.drawCenteredText(UI_12_FONT_ID, midY - 20, tr(STR_CLOCK_SYNC_NO_WIFI), true, EpdFontFamily::BOLD);
-      UITheme::drawCenteredWrappedText(
-          renderer,
-          Rect{metrics.contentSidePadding, hintTop, pageWidth - 2 * metrics.contentSidePadding,
-               3 * renderer.getLineHeight(UI_10_FONT_ID)},
-          UI_10_FONT_ID, tr(STR_CLOCK_SYNC_NO_WIFI_HINT), 3, true, EpdFontFamily::REGULAR,
-          UITheme::TextVerticalAlignment::TOP);
+      renderer.drawCenteredText(UI_10_FONT_ID, midY + 10, tr(STR_CLOCK_SYNC_NO_WIFI_HINT));
       break;
     case FAILED:
-      renderer.drawCenteredText(UI_12_FONT_ID, midY - 20, tr(STR_CLOCK_SYNC_FAIL), true, EpdFontFamily::BOLD);
-      UITheme::drawCenteredWrappedText(
-          renderer,
-          Rect{metrics.contentSidePadding, hintTop, pageWidth - 2 * metrics.contentSidePadding,
-               3 * renderer.getLineHeight(UI_10_FONT_ID)},
-          UI_10_FONT_ID, tr(STR_CLOCK_SYNC_FAIL_HINT), 3, true, EpdFontFamily::REGULAR,
-          UITheme::TextVerticalAlignment::TOP);
+      renderer.drawCenteredText(UI_12_FONT_ID, midY - 20, tr(STR_SYNC_FAILED_MSG), true, EpdFontFamily::BOLD);
+      renderer.drawCenteredText(UI_10_FONT_ID, midY + 10, tr(STR_CHECK_SERIAL_OUTPUT));
       break;
   }
 
-  if (!BoardConfig::isSticky() && state != SYNCING) {
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
+  if (state != SYNCING) {
+    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   }
 
-  renderer.displayBuffer();
+  renderer.displayBuffer(screenTransitionRefresh.modeFor(static_cast<uint8_t>(state)));
 }

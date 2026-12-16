@@ -1,20 +1,17 @@
 #pragma once
 #include <Arduino.h>
-#include <BoardConfig.h>
 #include <EInkDisplay.h>
+#ifndef SIMULATOR
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#endif
 
 class HalDisplay {
  public:
-  using Controller = BoardConfig::DisplayController;
-  Controller getController() const;
-
   using GrayscaleMode = freeink::GrayscaleMode;
   using GrayscaleCapabilities = freeink::GrayscaleCapabilities;
   using GrayscaleBase = freeink::GrayscaleBase;
-  using GrayscaleEncoding = freeink::GrayscaleEncoding;
-
   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const;
-
   // Constructor with pin configuration
   HalDisplay();
 
@@ -28,6 +25,8 @@ class HalDisplay {
     FAST_REFRESH   // Fast refresh using custom LUT
   };
 
+  bool displayGrayscaleBase(GrayscaleMode mode, RefreshMode fallback, bool turnOffScreen = false);
+
   // Pass seamless=true on any path where the panel already shows the
   // content it should after begin() returns (silent reboot's popup,
   // sleep-wake with a restored buffer). Skips the wakeup-gated
@@ -35,6 +34,13 @@ class HalDisplay {
   // counter; otherwise the first two paints get promoted to FULL
   // (~770ms each on X3).
   void begin(bool seamless = false);
+  // Starts hardware initialization on SDMMC S3 boards; begin() joins it before
+  // applying wake policy. SPI boards keep their existing synchronous path.
+  void startBegin();
+
+  // Selected SDK driver identity; nullptr before display initialization.
+  const char* getControllerName() const;
+  const char* getPanelName() const;
 
   // Display dimensions
   static constexpr uint16_t DISPLAY_WIDTH = EInkDisplay::DISPLAY_WIDTH;
@@ -50,9 +56,16 @@ class HalDisplay {
                             bool fromProgmem = false) const;
 
   void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
-  // Physical, byte-aligned window; invalid regions are rejected without painting.
-  bool displayWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool turnOffScreen = false);
-  bool supportsFastWindow() const;
+  // Persistently invert panel output while leaving framebuffer drawing in its
+  // normal logical colors.
+  void setInverted(bool inverted);
+  // Called under RenderLock around book-page presentation, including its AA pass.
+  void setReaderRefresh(bool reading);
+  void setOverlayFullTone(bool fullTone);
+  bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool restore);
+  // Restore the controller's old-image plane from the saved Quick Resume frame.
+  // Returns false when the SDK or panel cannot support a differential first paint.
+  bool restoreVisibleFrame();
   // Non-blocking refresh (shadow-free): starts the panel waveform and returns
   // while the panel refreshes on its own. The framebuffer must stay untouched
   // until waitRefreshComplete(), and the caller must rebuild the differential
@@ -61,22 +74,24 @@ class HalDisplay {
   void displayBufferAsync(RefreshMode mode = RefreshMode::FAST_REFRESH);
   // Block until a pending deferred refresh completes (no-op when none is).
   void waitRefreshComplete();
+#if FREEINK_DEVICE_PICCO
+  void powerOffBetweenFrames();
+#endif
   // True when displayBufferAsync() genuinely overlaps (panel driver defers);
   // false where it falls back to a blocking refresh.
   bool supportsAsyncRefresh() const;
-  // True when an ordinary deferred B/W refresh is suitable as the base for a
-  // grayscale pass. X3 needs its controller-specific grayscale base waveform.
+  // True when the normal async refresh is equivalent to the panel's grayscale
+  // base pass. X3 has a dedicated grayscale waveform and must stay blocking.
   bool supportsAsyncGrayscaleBase() const;
+  bool supportsDeferredGrayscaleBase() const;
+  bool displayGrayscaleBaseAsync(RefreshMode fallback);
   void refreshDisplay(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
-
-  // Output polarity. The framebuffer remains in normal polarity; inversion is
-  // applied by the display driver while sending it to the panel.
-  void setInverted(bool inverted);
-  bool toggleInverted();
   bool isInverted() const;
 
   // Power management
   void deepSleep();
+  // Caller holds RenderLock; parks the controller without changing device sleep or frontlight.
+  void controllerIdle();
 
   // Access to frame buffer
   uint8_t* getFrameBuffer() const;
@@ -97,11 +112,12 @@ class HalDisplay {
   void preconditionGrayscale(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 
   // Display the framebuffer as the base frame for a grayscale overlay that
-  // follows. On X3, HALF fallback first requests a resync to match
-  // displayBuffer(HALF); FAST fallback keeps the OEM differential base waveform
-  // ("AA-pre-BW(mid)"). Other panels display normally with `fallback` mode.
+  // follows. X3 uses the OEM differential base waveform ("AA-pre-BW(mid)");
+  // other panels display normally with `fallback` mode (previous behavior).
+  // Forces the same X3 resync that displayBuffer(HALF)/displayBuffer(FULL) do
+  // whenever `fallback` isn't FAST_REFRESH, so a HALF/FULL caller gets a clean
+  // base instead of ghosting through the differential waveform.
   void displayGrayscaleBase(RefreshMode fallback = HALF_REFRESH, bool turnOffScreen = false);
-  bool displayGrayscaleBase(GrayscaleMode mode, RefreshMode fallback = HALF_REFRESH, bool turnOffScreen = false);
 
   void copyGrayscaleBuffers(const uint8_t* lsbBuffer, const uint8_t* msbBuffer);
   void copyGrayscaleLsbBuffers(const uint8_t* lsbBuffer);
@@ -114,14 +130,9 @@ class HalDisplay {
   // straight to the controller; supportsStripGrayscale() gates the path. See
   // EInkDisplay::writeGrayscalePlaneStrip.
   void writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* rows, uint16_t yStart, uint16_t numRows);
+  // Firmware policy for the reader's extra white-image refresh.
+  bool shouldSkipImageBlanking() const;
   bool supportsStripGrayscale() const;
-
-  // True when displayGrayscaleBase() defers the base activation so the gray
-  // planes join it in a single waveform (Paper Mono). Callers should then route
-  // the base of a grayscale page through displayGrayscaleBase() instead of
-  // displayBuffer(): a separate B/W refresh first makes the gray pass re-drive
-  // the whole text body (a visible flash).
-  bool combinesGrayscaleBase() const;
 
   // Runtime geometry passthrough
   uint16_t getDisplayWidth() const;
@@ -130,6 +141,12 @@ class HalDisplay {
   uint32_t getBufferSize() const;
 
  private:
+  void beginHardware();
+  bool hardwareReady = false;
+#ifndef SIMULATOR
+  StaticSemaphore_t beginDoneStorage{};
+  SemaphoreHandle_t beginDone = nullptr;
+#endif
   EInkDisplay einkDisplay;
 };
 

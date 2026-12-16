@@ -38,7 +38,8 @@ class Hyphenator {
 
   // Provide a publication-level language hint (e.g. "en", "en-US", "ru") used to select hyphenation rules.
   static void setPreferredLanguage(const std::string& lang);
-  static uintptr_t cacheIdentity();
+  static bool primaryLanguageTag(const std::string& lang, char out[3]);
+  static uint32_t patternIdentity(const std::string& lang);
 
  private:
   static const LanguageHyphenator* cachedHyphenator_;

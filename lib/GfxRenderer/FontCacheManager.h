@@ -7,25 +7,22 @@
 
 class FontDecompressor;
 class SdCardFont;
-class TtfEpdFont;
 
 class FontCacheManager {
  public:
-  FontCacheManager(const std::map<int, EpdFontFamily>& fontMap, const std::map<int, SdCardFont*>& sdCardFonts,
-                   const std::map<int, TtfEpdFont*>& ttfFonts);
+  enum class PreparationPolicy : uint8_t { Normal, DictionaryLean, IdleScalable };
+
+  FontCacheManager(const std::map<int, EpdFontFamily>& fontMap, const std::map<int, SdCardFont*>& sdCardFonts);
 
   void setFontDecompressor(FontDecompressor* d);
 
   void clearCache();
-  // Release every rebuildable font cache while keeping the fonts loaded:
-  //   * SD (.cpfont): mini glyph/kern arenas, ligature tables, overflow
-  //     rings, advance tables (SdCardFont::releaseResidentCaches).
-  //   * TTF (vector): byte arenas, glyph tables, and the lazy bold/italic
-  //     FreeType faces (TtfEpdFont::releaseResidentCaches).
-  // Everything faults back in on demand. For heap-critical transitions (e.g.
-  // web-server + WiFi startup, image decode, dictionary, sleep).
   void releaseSdFontCaches();
-  void prewarmCache(int fontId, const char* utf8Text, uint8_t styleMask = 0x0F, bool accumulate = true);
+  // Call only between render/layout operations with the render lock held.
+  // Keep all caches of the active SD font (including aliases) warm for layout.
+  void releaseInactiveSdFontCaches(int activeFontId);
+  bool prewarmCache(int fontId, const char* utf8Text, uint8_t styleMask = 0x0F,
+                    PreparationPolicy policy = PreparationPolicy::Normal);
   void logStats(const char* label = "render");
   void resetStats();
 
@@ -36,13 +33,30 @@ class FontCacheManager {
   // The FontDecompressor pointer, needed by GfxRenderer::getGlyphBitmap()
   FontDecompressor* getDecompressor() const { return fontDecompressor_; }
 
+#if CROSSINK_SCALABLE_FONTS
+  // Fixed scratch owned by the reader, not the stack. No page/font pointers survive a tick.
+  struct IdleScalableJob {
+    uint32_t codepoints[512] = {};
+    int fontIds[4] = {};
+    uint16_t count = 0;
+    uint16_t cursor = 0;
+    void reset() { count = cursor = 0; }
+  };
+  enum class IdleResult : uint8_t { Complete, Yielded, Failed };
+  bool isScalableFont(int fontId) const;
+  IdleResult prewarmIdleSlice(IdleScalableJob& job, bool (*shouldYield)(void*), void* context, uint16_t maxGlyphs = 16,
+                              bool (*cancelled)(void*) = nullptr);
+#endif
+
   // RAII scope for two-pass prewarm pattern
-  enum class ScopeCache : uint8_t { Transient, Reader, Reset };
   class PrewarmScope {
    public:
-    explicit PrewarmScope(FontCacheManager& manager, ScopeCache cache = ScopeCache::Transient);
+    explicit PrewarmScope(FontCacheManager& manager, PreparationPolicy policy);
     ~PrewarmScope();
-    void endScanAndPrewarm(bool (*continueWork)(void*) = nullptr, void* workContext = nullptr);
+    bool endScanAndPrewarm();
+#if CROSSINK_SCALABLE_FONTS
+    void endScanForIdle(IdleScalableJob& job);
+#endif
     PrewarmScope(PrewarmScope&& other) noexcept;
     PrewarmScope& operator=(PrewarmScope&&) = delete;
     PrewarmScope(const PrewarmScope&) = delete;
@@ -50,18 +64,14 @@ class FontCacheManager {
 
    private:
     FontCacheManager* manager_;
-    ScopeCache cache_;
+    PreparationPolicy policy_;
     bool active_ = true;
   };
-  // Reader scopes retain bounded SD/vector glyph and kerning caches between pages.
-  PrewarmScope createPrewarmScope(ScopeCache cache = ScopeCache::Transient);
+  PrewarmScope createPrewarmScope(PreparationPolicy policy = PreparationPolicy::Normal);
 
  private:
-  void clearScopeCache(ScopeCache cache);
   const std::map<int, EpdFontFamily>& fontMap_;
   const std::map<int, SdCardFont*>& sdCardFonts_;
-  // Read only when CROSSPOINT_VECTOR_FONTS is on (PSRAM boards).
-  [[maybe_unused]] const std::map<int, TtfEpdFont*>& ttfFonts_;
   FontDecompressor* fontDecompressor_ = nullptr;
 
   enum class ScanMode : uint8_t { None, Scanning };
@@ -80,6 +90,7 @@ class FontCacheManager {
   int scanFontIds_[MAX_SCAN_FONTS] = {};
   uint32_t scanCodepoints_[MAX_SCAN_CODEPOINTS + 1] = {};
   uint16_t scanGroupCounts_[SCAN_GROUP_COUNT] = {};
+  uint16_t scanGroupUses_[SCAN_GROUP_COUNT] = {};  // Saturated occurrence counts; 32 bytes, no glyph storage.
   uint16_t scanCodepointCount_ = 0;
   uint8_t scanFontCount_ = 0;
   bool scanOverflowWarned_ = false;

@@ -1,75 +1,65 @@
 #pragma once
-#include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <vector>
 
 #include "Epub.h"
-#include "PageCacheWriter.h"
+#include "EpubRenderMode.h"
 #include "ReaderRenderSpec.h"
+#include "SectionPageIndex.h"
 
 class Page;
 class GfxRenderer;
-class ChapterParser;
+class ChapterHtmlSlimParser;
 class CssParser;
-class PageReadBudget;
+
+struct SectionBuildOptions {
+  const char* previewAnchor = nullptr;
+  uint16_t previewMaxPages = 0;
+  // Full-section callers can stop between parser chunks without creating a
+  // readable partial cache. The callback must remain valid for the build.
+  bool (*shouldCancel)(void* context) = nullptr;
+  void* cancelContext = nullptr;
+  bool* cancellationObserved = nullptr;
+  // Leave the whole-section font advance prewarm out of the first chunk so the first
+  // page lays out sooner; the caller then runs it with prewarmSomeMore().
+  bool deferAdvancePrewarm = false;
+  // Stable-page coordinates stay in the manifest's word/character units until
+  // the parser knows the spine's source-text length. This avoids treating page
+  // density as uniform when selecting the rendered screen.
+  uint32_t referenceUnitOffset = 0;
+  uint32_t referenceUnitCount = 0;
+  bool referenceUnitsAreCharacters = false;
+  uint16_t* resolvedReferencePage = nullptr;
+
+  // Full builds call this between parser steps with no storage lock held.
+  // Callers retain responsibility for any render/display lock.
+  void (*onBuildCheckpoint)() = nullptr;
+
+  bool isPreview() const { return previewAnchor && previewAnchor[0] != '\0' && previewMaxPages > 0; }
+  bool isCancellationRequested() const { return shouldCancel && shouldCancel(cancelContext); }
+};
 
 class Section {
-  std::shared_ptr<Epub> epub;
+  std::shared_ptr<Epub> epubOwner;
+  Epub* epub;
   const int spineIndex;
   GfxRenderer& renderer;
   std::string filePath;
   HalFile file;
-  mutable HalMemory::PsramBuffer pageReadBuffer;
-  mutable std::mutex pageReadMutex;
-  mutable bool pageReadBufferAttempted = false;
-  std::unique_ptr<Page> readCachedPage(HalFile& input, PageReadBudget* budget = nullptr,
-                                       size_t maxBytes = SIZE_MAX) const;
-  static constexpr uint8_t LAYOUT_CACHE_SLOTS = 4;
-  bool layoutCacheReady_ = true;
-  EpubEngine engine_ = EpubEngine::Modern;
 
-  void writeSectionFileHeader(const ReaderRenderSpec& spec);
-  bool loadLayoutCandidate(const ReaderRenderSpec& spec);
-  bool loadReaderLayout(const ReaderRenderSpec& spec);
-  std::string layoutSlotPath(uint8_t slot) const;
-  std::string preparedLayoutPath(const ReaderRenderSpec& spec) const;
-  // The spec a build and its cache really use: a standalone document forces
-  // images off.
-  ReaderRenderSpec effectiveSpec(const ReaderRenderSpec& requested) const;
-  uint32_t onPageComplete(std::unique_ptr<Page> page);
-  void discardBuild();
-
-  // Page-offset table entry, kept in RAM while an incremental build is running so
-  // already-built pages can be located in the partially-written .bin.
-  struct PageLutEntry {
-    uint32_t fileOffset;
-    uint16_t paragraphIndex;
-    uint16_t listItemIndex;
-    uint32_t visibleTextOffset;
-  };
-  // Held only while an incremental build is in progress (see startBuild). Carries the
-  // live parser plus the strings it references (the parser stores them by reference)
-  // and the in-RAM page-offset table. The table is a deque so it grows in small chunks: a vector
-  // doubling past 1024 pages needs 24 KB contiguous, and a failed allocation aborts. The deque
-  // (like the parser's anchor list) takes one ~0.5 KB node as soon as the build starts.
   struct BuildContext {
-    explicit BuildContext(HalFile& file);
-    PageCacheWriter writer;
-    bool cacheWriteFailed = false;
-    bool formatBuild = false, preview = false, parserFinished = false;
-    ReaderRenderSpec spec;
-    std::unique_ptr<ChapterParser> parser;
-    std::deque<PageLutEntry> lut;
+    std::unique_ptr<ChapterHtmlSlimParser> parser;
+    SectionPageIndex pageIndex;
     std::string parsePath;
     std::string contentBase;
     std::string imageBasePath;
     std::string htmlPath;
     std::string tmpHtmlPath;
+    std::string tmpSectionPath;
     bool reusedHtml = false;
+    bool pageCompletionFailed = false;
     CssParser* cssParser = nullptr;
     // HTML byte progress, for estimating the section's total page count while it's still building.
     uint32_t bytesConsumed = 0;
@@ -79,26 +69,38 @@ class Section {
     // the EMA is stepped once per build advance (not per redraw) to damp that wobble.
     float smoothedEstimate = 0;
     uint32_t smoothedAtConsumed = 0;
+    // Staging buffer for page serialization (see onPageComplete()).
+    std::unique_ptr<uint8_t[]> pageWriteBuffer;
   };
   std::unique_ptr<BuildContext> build_;
-  // Set by the standalone constructor: a document that is already an HTML file
-  // on the card, with no Epub behind it. Empty when built from an Epub.
-  std::string standaloneHtmlPath_;
-  std::string standaloneCacheDir_;
-  std::vector<std::string> standaloneAnchors_;
-  bool captureFootnotes_ = true;
+  // createSectionFile()'s staging buffer while that full build runs; it owns the
+  // allocation. Incremental builds use BuildContext::pageWriteBuffer instead.
+  uint8_t* fullBuildPageWriteBuffer_ = nullptr;
   bool buildComplete_ = false;
-  // Pages laid out by the active build (== build_->lut.size()). Distinct from pageCount,
-  // which is the pages *available to read* and also counts a loaded partial file's pages.
+  bool lastImagesWereSuppressed_ = false;
+  bool lastLayoutAbortedForLowMemory_ = false;
+  uint16_t imageEstimateViewportHeight_ = 0;
+  uint16_t imageEstimateViewportWidth_ = 0;
+  uint32_t protectedImageUnits_ = 0;
+  // Pages laid out by the active build. Distinct from pageCount, which is the pages
+  // available to read and may include a loaded partial file's pages.
   uint16_t builtPageCount_ = 0;
-  // A partial section file (suspended build from a previous session) is loaded at filePath.
-  // Its pages 0..partialPageCount_-1 are readable while a rebuild extends past them.
   bool partial_ = false;
   uint16_t partialPageCount_ = 0;
-  // Parse watermark from the partial's trailer, for estimating the total page count.
+  uint32_t partialProtectedImageUnits_ = 0;
   uint32_t partialBytesConsumed_ = 0;
   uint32_t partialTotalBytes_ = 0;
-  bool startBuildImpl(const ReaderRenderSpec& spec, const std::function<void()>& popupFn, bool allowCacheReplay);
+  std::string activeBuildTmpSectionPath_;
+
+  uint32_t baseLayoutSignature_ = 0;
+  bool publisherFontsEnabled_ = false;
+  uint32_t publisherFontFaces_ = 0;
+  uint32_t publisherFaceSignature_ = 0;
+  uint32_t publisherLoadedFaces_ = 0;
+  bool writePublisherFontState();
+  bool writeSectionFileHeader(const ReaderRenderSpec& spec);
+  uint32_t onPageComplete(std::unique_ptr<Page> page);
+  bool ensureBuildFileOpen();
   bool finalizeBuild();
   // Write the LUTs/anchor map (and, for a partial, the watermark trailer), patch the
   // header, stamp the version byte, and swap the tmp .bin over filePath.
@@ -106,55 +108,43 @@ class Section {
   // Builds write here and are swapped over filePath only on commit, so a prior
   // partial/finalized file stays readable while a rebuild is in progress.
   std::string binTmpPath() const { return filePath + ".part"; }
-  std::unique_ptr<Page> loadPageAt(int page, PageReadBudget* budget = nullptr) const;
+  std::unique_ptr<Page> loadPageAt(int page) const;
+  std::optional<uint32_t> getTextOffsetForPage(uint16_t page, bool reference, uint32_t* textLength) const;
   // Read a page already laid out by the in-progress build (page < build LUT size), from
   // the partially-written tmp .bin without disturbing the build's write cursor.
   std::unique_ptr<Page> loadPageDuringBuild(int page);
-  bool openAnchorMap(HalFile& anchorFile, uint16_t& count) const;
 
  public:
+  uint32_t layoutSignature() const {
+    return publisherFontFaces_ ? (baseLayoutSignature_ ^ publisherFaceSignature_) * 16777619U : baseLayoutSignature_;
+  }
   uint16_t pageCount = 0;
   int currentPage = 0;
 
-  // Constructor and destructor are out-of-line: BuildContext holds a unique_ptr to the
-  // forward-declared ChapterParser, whose full definition is only visible in the .cpp.
-  explicit Section(const std::shared_ptr<Epub>& epub, int spineIndex, GfxRenderer& renderer);
-  // A standalone document: htmlPath is an existing XHTML file, cacheDir receives
-  // sections/<index>.bin, and every id in sectionAnchors starts a fresh page.
-  // No zip, no CSS, no images (the section forces that in the spec it uses),
-  // and no footnote entries unless captureFootnotes. The Wikipedia app lays out an
-  // article this way; nothing else about the section changes.
-  Section(std::string htmlPath, std::string cacheDir, int index, GfxRenderer& renderer,
-          std::vector<std::string> sectionAnchors, bool captureFootnotes);
+  explicit Section(const std::shared_ptr<Epub>& epub, int spineIndex, GfxRenderer& renderer,
+                   const char* cacheSuffix = "");
+  explicit Section(Epub& epub, int spineIndex, GfxRenderer& renderer, const char* cacheSuffix = "");
   ~Section();
   bool loadSectionFile(const ReaderRenderSpec& spec);
-  bool startFormatBuild(const ReaderRenderSpec& spec, const std::function<void()>& popupFn = nullptr);
-  bool isFormatBuild() const { return build_ && build_->formatBuild; }
-  bool layoutFinished() const { return buildComplete_ || (build_ && build_->parserFinished); }
-  void allowFormatPersistence();
-
-  static uint8_t cacheVersion();
-  // Batch preparation keeps named layouts outside the reader's four-slot ring.
-  // On a miss, startBuild() writes this path; matching ring files are copied.
-  bool loadPreparedSectionFile(const ReaderRenderSpec& spec);
   bool clearCache() const;
-  bool createSectionFile(const ReaderRenderSpec& spec, const std::function<void()>& popupFn = nullptr);
+  bool createSectionFile(const ReaderRenderSpec& spec, const std::function<void()>& popupFn = nullptr,
+                         bool* imagesWereSuppressed = nullptr, bool* layoutAbortedForLowMemory = nullptr,
+                         SectionBuildOptions buildOptions = {});
 
-  // Incremental build: lay out the section a few pages at a time so a large chapter
-  // can show its first page immediately and keep the UI responsive while the rest
-  // builds. createSectionFile() above is the one-shot wrapper over these.
-  //   if (!startBuild(...)) fail;
-  //   each tick: buildSomeMore(N); render up to pageCount; when isBuildComplete() stop.
-  bool startBuild(const ReaderRenderSpec& spec, const std::function<void()>& popupFn = nullptr);
-  // Lay out up to maxPages more pages (maxPages <= 0 = build to completion). Returns
-  // false on error (the build is abandoned). Sets isBuildComplete() when finished.
-  // yieldNow, when given, is asked after every parse step (1 KB of HTML, whose callbacks may
-  // lay out and write several pages); true ends the call early so the caller can serve input.
-  // The next call resumes where this one left off.
-  // maxMillis is a cooperative budget checked between parser steps.
-  bool buildSomeMore(int maxPages, bool (*yieldNow)() = nullptr, uint32_t maxMillis = 0);
+  bool startBuild(const ReaderRenderSpec& spec, SectionBuildOptions buildOptions = {},
+                  const std::function<void()>& popupFn = nullptr);
+  bool buildSomeMore(int maxPages);
+  // One slice of the build's deferred font advance prewarm; false when none is left.
+  bool prewarmSomeMore();
+  void releaseBuildFile();
+#if CROSSINK_SCALABLE_FONTS
+  uint32_t publisherBodyFontFamily();
+#endif
+  bool lastBuildImagesWereSuppressed() const { return lastImagesWereSuppressed_; }
+  bool lastBuildLayoutAbortedForLowMemory() const { return lastLayoutAbortedForLowMemory_; }
   bool isBuilding() const { return static_cast<bool>(build_); }
   bool isBuildComplete() const { return buildComplete_; }
+  bool activeBuildHasCaughtReadablePages() const { return !build_ || builtPageCount_ >= pageCount; }
   // Best-known total page count: the exact pageCount once finalized, or a smoothed byte-based
   // estimate (pages so far scaled by totalBytes/bytesConsumed, damped by an EMA) while a giant spine
   // is still building, so "page X of Y" / progress don't read off the small build watermark.
@@ -172,15 +162,12 @@ class Section {
   // Unified page read: from the active build if it has reached the page, otherwise from
   // the on-disk file (finalized section, or a partial the rebuild hasn't caught up to).
   std::unique_ptr<Page> loadPage(int page);
-  // Finalized text pages only; a failed speculative load never changes the cache.
-  std::unique_ptr<Page> loadPageForPrefetch(int page, size_t memoryBudget) const;
 
-  std::string getTextFromSectionFile();
+  std::unique_ptr<Page> loadPageFromSectionFile();
 
   // Resolve an anchor from the in-progress build first, then the on-disk anchor map
   // (covers finalized sections and partials from a previous session).
   std::optional<uint16_t> findAnchor(const std::string& anchor) const;
-  // Select a TOC boundary without reopening the anchor map for every story.
   int getTocIndexForPage(int page) const;
 
   // True if this spine's unzipped HTML is already cached, so a build won't pay the (multi-second on a
@@ -188,6 +175,7 @@ class Section {
   bool hasHtmlCache() const;
 
   // Look up the page number for an anchor id from the section cache file.
+  bool openAnchorMap(FsFile& f, uint16_t& count) const;
   std::optional<uint16_t> getPageForAnchor(const std::string& anchor) const;
 
   // Look up an anchor among the pages built so far by the in-progress build, so an anchor jump
@@ -198,32 +186,38 @@ class Section {
   // Get the page count from the section cache file without fully loading it.
   std::optional<uint16_t> getCachedPageCount() const;
 
+  // Image units already protected by laid-out pages, and the non-image units
+  // projected through the section's XHTML byte density. Both accessors are
+  // allocation-free and are used by grouped-chapter progress estimates.
+  uint64_t estimatedProtectedImageUnits() const;
+  uint64_t estimatedNonImageProjectionUnits() const;
+
   // Look up the page number for a synthetic paragraph index from XPath p[N].
+  // Checks the active incremental build before falling back to the committed cache.
   std::optional<uint16_t> getPageForParagraphIndex(uint16_t pIndex) const;
+
+  // Look up a synthetic paragraph among pages produced by the active build only.
+  std::optional<uint16_t> findParagraphDuringBuild(uint16_t pIndex) const;
 
   // Look up the page number for a running list-item index from the li LUT.
   std::optional<uint16_t> getPageForListItemIndex(uint16_t liIndex) const;
 
   // Look up the synthetic paragraph index for the given rendered page.
   std::optional<uint16_t> getParagraphIndexForPage(uint16_t page) const;
+  struct ParagraphPosition {
+    uint16_t index;
+    uint16_t offset;
+    uint16_t span;
+  };
+  // Capture the contiguous paragraph run using one cache-file session.
+  std::optional<ParagraphPosition> getParagraphPositionForPage(uint16_t page) const;
 
-  // Exact zero-based visible Unicode-codepoint offset where a rendered page
-  // starts. Available from both an active build and finalized/partial caches.
+  // Look up the running list-item index for the given rendered page.
+  std::optional<uint16_t> getListItemIndexForPage(uint16_t page) const;
+
+  // Content coordinate recorded at the start of each rendered page. Available
+  // for finalized sections and the readable prefix of incremental sections.
   std::optional<uint32_t> getVisibleTextOffsetForPage(uint16_t page) const;
-
-  // Derive the local page containing an exact visible-text offset. When
-  // preferFirstAtOffset is true, ties caused by zero-width content such as an
-  // image-only page select the first page at that offset.
+  std::optional<uint32_t> getReferenceTextOffsetForPage(uint16_t page, uint32_t& textLength) const;
   std::optional<uint16_t> getPageForVisibleTextOffset(uint32_t offset, bool preferFirstAtOffset = false) const;
-
-  // True once the active build has laid out a page starting strictly past `offset`, i.e.
-  // getPageForVisibleTextOffset() can resolve it from the build without laying out more.
-  // Lets a caller build to a content target instead of a page number, which is what a
-  // re-pagination needs: the old page index no longer names the same content.
-  // False with no build running -- there is nothing left to wait for, so the on-disk
-  // cache answers directly.
-  bool buildReachedVisibleTextOffset(uint32_t offset) const {
-    // Equal offsets may belong to image-only pages before the target text page.
-    return build_ && !build_->lut.empty() && offset < build_->lut.back().visibleTextOffset;
-  }
 };

@@ -1,4 +1,6 @@
 #pragma once
+#include <I18n.h>
+
 #include <functional>
 #include <string>
 
@@ -7,22 +9,33 @@
 
 class ConfirmationActivity : public Activity {
  private:
-  // Input data
-  std::string heading;
-  std::string body;
-
+  std::string popupTitle;
   OptionPopup confirmPopup;
-  bool acknowledgeOnly;
-  std::string cancelLabel, confirmLabel;
+  std::string customCancelLabel, customConfirmLabel;
+  bool ignoreConfirmRelease = false;
+  bool overrideDisabledReaderTouchscreen = false;
+  StrId cancelLabel = StrId::STR_CANCEL;
+  StrId confirmLabel = StrId::STR_CONFIRM;
 
  public:
   ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& heading,
-                       const std::string& body, bool acknowledgeOnly = false);
+                       const std::string& body, bool ignoreInitialConfirmRelease = false,
+                       bool overrideDisabledReaderTouchscreen = false);
 
-  ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& heading,
-                       const std::string& body, const std::string& cancelLabel, const std::string& confirmLabel);
+  // Replaces the Cancel / Confirm option labels. Call before the activity starts.
+  void setOptionLabels(StrId cancel, StrId confirm) {
+    cancelLabel = cancel;
+    confirmLabel = confirm;
+  }
+
+  void setOptionLabels(const std::string& cancel, const std::string& confirm) {
+    customCancelLabel = cancel;
+    customConfirmLabel = confirm;
+  }
 
   void onEnter() override;
+  void onExit() override;
   void loop() override;
   void render(RenderLock&& lock) override;
+  bool allowPowerAsConfirmInReaderMode() const override { return true; }
 };

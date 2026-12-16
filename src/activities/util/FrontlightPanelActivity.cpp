@@ -1,57 +1,51 @@
 #include "FrontlightPanelActivity.h"
 
-#include <BlePageTurner.h>
-#include <BoardConfig.h>
-#include <ChromeRegion.h>
-#include <FreeInkUIIcon.h>
+#include <CrossInkHalFrontlight.h>
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
-#include <HalBuzzer.h>
-#include <HalClock.h>
-#include <HalFrontlight.h>
-#include <HalGPIO.h>
-#include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Memory.h>
-#include <WiFi.h>
-#include <esp_mac.h>
 
 #include <algorithm>
 #include <cstdio>
-#include <ctime>
-#include <iterator>
 
-#include "../network/WifiSelectionActivity.h"
-#include "../reader/ReaderUtils.h"
 #include "CrossPointSettings.h"
+#include "FilenameFontSystem.h"
 #include "MappedInputManager.h"
-#include "OpdsServerStore.h"
-#include "WifiCredentialStore.h"
-#include "activities/settings/BleSettingsActivity.h"
-#include "apps_local/Shelf.h"
-#include "apps_local/power/PowerMenuActivity.h"
-#include "apps_local/reading/ReadingStatsActivity.h"
-#include "apps_local/tools/QuickMenuStore.h"
-#include "apps_local/ui/PixelMenuTheme.h"
-#include "apps_local/ui/QuickActionSupport.h"
-#include "apps_local/ui/QuickSettingsDirtyRegion.h"
-#include "apps_local/ui/Rotation.h"
+#include "activities/ActivityManager.h"
+#include "activities/RenderLock.h"
+#include "activities/home/BookActions.h"
+#include "activities/settings/SettingsActivity.h"
+#include "components/DrawerHandle.h"
+#include "components/HeaderDate.h"
+#include "components/ReaderBookSummary.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
-#include "components/icons/customListIcons.h"
+#include "components/UiAppHelpers.h"
+#include "components/icons/frontlightHeaderIcons.h"
 #include "components/icons/listIcons.h"
+#include "components/icons/readingStatsIcons.h"
+#include "components/icons/tablerIcons.h"
+#include "components/icons/touchscreenStateIcons.h"
+#include "util/ReaderBookProgress.h"
 
 namespace fui = freeink::ui;
 
 namespace {
-constexpr fui::ActionId ACTION_BRIGHTNESS = quickui::Brightness;
-constexpr fui::ActionId ACTION_WARMTH = quickui::Warmth;
-constexpr fui::ActionId ACTION_BRIGHTNESS_STEP = quickui::BrightnessStep;
-constexpr fui::ActionId ACTION_WARMTH_STEP = quickui::WarmthStep;
-constexpr fui::ActionId ACTION_TILE = quickui::Tile;  // value = tile index
-
-// Buttons and physical keys use ten-point steps; zero switches the light off.
-constexpr int BRIGHTNESS_STEP = 10;
-constexpr uint8_t MIN_BRIGHTNESS = 0;
+constexpr fui::ActionId ACTION_BRIGHTNESS = 1;
+constexpr fui::ActionId ACTION_WARMTH = 2;
+constexpr fui::ActionId ACTION_TOGGLE = 3;
+constexpr fui::ActionId ACTION_BRIGHTNESS_STEP = 4;
+constexpr fui::ActionId ACTION_WARMTH_STEP = 5;
+constexpr fui::ActionId ACTION_QUICK = 6;
+constexpr fui::ActionId ACTION_DISMISS = 7;
+constexpr int BRIGHTNESS_STEP = 5;
+constexpr int FINE_STEP = 1;
+constexpr int HEADER_ICON_SIZE = 24;
+constexpr int HEADER_BUTTON_WIDTH = 64;
+constexpr int HEADER_CONTENT_BOTTOM_GAP = 8;
+constexpr int ACTION_BAR_HEIGHT = 58;
 
 uint8_t percentFromPermille(const int16_t permille) {
   int value = (static_cast<int>(permille) * 100 + 500) / 1000;
@@ -59,554 +53,296 @@ uint8_t percentFromPermille(const int16_t permille) {
   if (value > 100) value = 100;
   return static_cast<uint8_t>(value);
 }
+
+fui::SheetProps frontlightSheetProps() {
+  fui::SheetProps sheet;
+  sheet.anchor = fui::SheetEdge::Top;
+  sheet.dismissAction = ACTION_DISMISS;
+  sheet.radius = 0;
+  return sheet;
+}
 }  // namespace
 
-FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : Activity("FrontlightPanel", renderer, mappedInput), UiAppHost(renderer) {
-  setInterfaceFontSection(menufont::Section::Controls);
-}
+FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                                 FrontlightPanelContext context)
+    : Activity("FrontlightPanel", renderer, mappedInput),
+      context(std::move(context)),
+      drawerState(this->context.drawerState),
+      uiTarget(makeUiTarget(renderer)),
+      app(uiTarget, uiTarget.deviceContext()) {}
 
 void FrontlightPanelActivity::onEnter() {
   Activity::onEnter();
+  if (context.activeReaderBook) {
+    RenderLock lock(*this);
+    filenameFontSystem.ensureLoaded(renderer);
+  }
 
-  syncLightState(true);
-  lightOnChanged = false;
-  backdropPainted = false;
-  lastClockPoll = millis();
-  bluetoothState = bluetoothui::current(SETTINGS.ble);
-  wifiConnected = WiFi.status() == WL_CONNECTED;
-  wifiActive = wifiConnected || WiFi.getMode() != WIFI_MODE_NULL;
+  // The HAL is the live source of truth; SETTINGS only mirrors it for boot.
+  brightness = Frontlight.brightness();
+  warmth = Frontlight.warmth();
+  observedLightOn = Frontlight.isOn();
+  initialInversion = SETTINGS.screenInverted;
+  initialTouchscreenDisabled = SETTINGS.disableReaderTouchscreen;
+  mappedInput.setReaderTouchscreenOverride(true);
+  // Picco also locks touch outside readers. Keep this recovery panel usable,
+  // preserving an outer recovery session when the drawer is nested.
+  previousTouchscreenRecoveryOverride = mappedInput.isTouchscreenRecoveryOverrideEnabled();
+  mappedInput.setTouchscreenRecoveryOverride(true);
 
-  resetUi();
+  uiReady = false;
+  applySharedUiTheme(app, uiTarget);
   app.on(ACTION_BRIGHTNESS, &FrontlightPanelActivity::onBrightnessEvent, this);
   app.on(ACTION_WARMTH, &FrontlightPanelActivity::onWarmthEvent, this);
+  app.on(ACTION_TOGGLE, &FrontlightPanelActivity::onToggleEvent, this);
   app.on(ACTION_BRIGHTNESS_STEP, &FrontlightPanelActivity::onBrightnessStepEvent, this);
   app.on(ACTION_WARMTH_STEP, &FrontlightPanelActivity::onWarmthStepEvent, this);
-  app.on(ACTION_TILE, &FrontlightPanelActivity::onTileEvent, this);
-  app.on(
-      quickui::WifiSettings,
-      [](const fui::ActionEvent&, void* user) {
-        auto* self = static_cast<FrontlightPanelActivity*>(user);
-        self->app.clearTapFlash();
-        self->openWifiSettings();
-      },
-      this);
-  app.on(
-      quickui::BluetoothSettings,
-      [](const fui::ActionEvent&, void* user) {
-        auto* self = static_cast<FrontlightPanelActivity*>(user);
-        self->app.clearTapFlash();
-        self->openBluetoothSettings();
-      },
-      this);
-  app.on(
-      quickui::Customize,
-      [](const fui::ActionEvent&, void* user) {
-        auto* self = static_cast<FrontlightPanelActivity*>(user);
-        self->app.clearTapFlash();
-        self->openQuickSettingsConfig();
-      },
-      this);
+  app.on(ACTION_QUICK, &FrontlightPanelActivity::onQuickActionEvent, this);
+  app.on(ACTION_DISMISS, &FrontlightPanelActivity::onDismissEvent, this);
   app.setScreen(&FrontlightPanelActivity::panelScreen, this);
+  prepareReaderDetailsLayout();
   requestUpdate();
 }
 
-void FrontlightPanelActivity::syncLightState(const bool useSavedWarmth) {
-  if (useSavedWarmth) rememberedWarmth = std::clamp<int>(SETTINGS.frontlightWarmthMemory, 1, 100);
-  brightness = std::max(MIN_BRIGHTNESS, Frontlight.brightness());
-  warmth = Frontlight.warmth();
-  if (warmth) rememberedWarmth = warmth;
-  lightOn = Frontlight.isOn() && brightness > 0;
-}
-
-void FrontlightPanelActivity::persistLightSettings() {
-  // Global actions and nested panels can change the light while Wi-Fi owns input.
-  syncLightState(suspendedForWifi);
-  // brightness/warmth are always restored unconditionally on boot (see
-  // main.cpp), so they never diverge from SETTINGS at onEnter() — comparing
-  // against SETTINGS here only fires on a genuine user change. lightOn has
-  // no such guarantee (see lightOnChanged's declaration), so it's gated on
-  // the user actually having touched it this session instead.
-  const bool changed = SETTINGS.frontlightBrightness != brightness || SETTINGS.frontlightWarmth != warmth ||
-                       SETTINGS.frontlightWarmthMemory != rememberedWarmth ||
-                       (lightOnChanged && SETTINGS.frontlightOn != (lightOn ? 1 : 0));
-  if (changed) {
-    SETTINGS.frontlightBrightness = brightness;
-    SETTINGS.frontlightWarmth = warmth;
-    SETTINGS.frontlightWarmthMemory = rememberedWarmth;
-    if (lightOnChanged) SETTINGS.frontlightOn = lightOn ? 1 : 0;
-    SETTINGS.saveToFile();
-  }
-}
-
 void FrontlightPanelActivity::onExit() {
-  persistLightSettings();
+  // Debounced persistence: one SPIFFS write on close, never per slider tick.
+  const bool inversionChanged = initialInversion != static_cast<bool>(SETTINGS.screenInverted);
+  const bool touchscreenChanged = initialTouchscreenDisabled != static_cast<bool>(SETTINGS.disableReaderTouchscreen);
+  const bool frontlightChanged = !context.showReaderDetails &&
+                                 (SETTINGS.frontlightBrightness != brightness || SETTINGS.frontlightWarmth != warmth ||
+                                  SETTINGS.frontlightOn != (Frontlight.isOn() ? 1 : 0));
+  if (frontlightChanged || inversionChanged || touchscreenChanged) {
+    if (!context.showReaderDetails) {
+      SETTINGS.frontlightBrightness = brightness;
+      SETTINGS.frontlightWarmth = warmth;
+      SETTINGS.frontlightOn = Frontlight.isOn() ? 1 : 0;
+    }
+    // The drawer can be opened over a dictionary or another reader child.
+    // Find the owning reader so its per-book values stay out of the global file.
+    activityManager.persistGlobalSettings();
+  }
+  mappedInput.setReaderTouchscreenOverride(false);
+  mappedInput.setTouchscreenRecoveryOverride(previousTouchscreenRecoveryOverride);
   Activity::onExit();
+}
+
+void FrontlightPanelActivity::onExternalFrontlightChange() {
+  brightness = Frontlight.brightness();
+  warmth = Frontlight.warmth();
+  observedLightOn = Frontlight.isOn();
+  requestUpdate();
 }
 
 void FrontlightPanelActivity::onBrightnessEvent(const fui::ActionEvent& event, void* user) {
   auto* self = static_cast<FrontlightPanelActivity*>(user);
   if (event.dragPermille < 0) return;
-  self->app.clearTapFlash();
-  const auto value = percentFromPermille(event.dragPermille);
-  if (value) {
-    self->brightness = value;
-    Frontlight.setBrightness(value);
-  }
-  if (self->lightOn != (value > 0)) {
-    self->lightOn = value > 0;
-    self->lightOnChanged = true;
-    Frontlight.setOn(self->lightOn);
-  }
+  self->brightness = percentFromPermille(event.dragPermille);
+  Frontlight.setBrightness(self->brightness);
+  // Adjusting brightness while off is an obvious "I want light" intent.
+  Frontlight.setOn(true);
+  self->observedLightOn = true;
 }
 
 void FrontlightPanelActivity::onWarmthEvent(const fui::ActionEvent& event, void* user) {
   auto* self = static_cast<FrontlightPanelActivity*>(user);
   if (event.dragPermille < 0) return;
-  self->app.clearTapFlash();
   self->warmth = percentFromPermille(event.dragPermille);
-  if (self->warmth) self->rememberedWarmth = self->warmth;
   Frontlight.setWarmth(self->warmth);
-  if (self->warmth && !self->lightOn) self->toggleLight();
 }
 
 void FrontlightPanelActivity::onBrightnessStepEvent(const fui::ActionEvent& event, void* user) {
-  auto* self = static_cast<FrontlightPanelActivity*>(user);
-  self->app.clearTapFlash();
-  self->adjustBrightness(event.value);
+  static_cast<FrontlightPanelActivity*>(user)->adjustBrightness(event.value * FINE_STEP);
 }
 
 void FrontlightPanelActivity::onWarmthStepEvent(const fui::ActionEvent& event, void* user) {
-  auto* self = static_cast<FrontlightPanelActivity*>(user);
-  self->app.clearTapFlash();
-  self->adjustWarmth(event.value);
+  static_cast<FrontlightPanelActivity*>(user)->adjustWarmth(event.value * FINE_STEP);
 }
 
-void FrontlightPanelActivity::onTileEvent(const fui::ActionEvent& event, void* user) {
-  static_cast<FrontlightPanelActivity*>(user)->runTile(event.value, event.longPress);
+void FrontlightPanelActivity::onToggleEvent(const fui::ActionEvent&, void* user) {
+  static_cast<FrontlightPanelActivity*>(user)->toggleLight();
 }
 
-void FrontlightPanelActivity::runTile(const int idx, const bool longPress) {
-  app.clearTapFlash();
-  if (idx < 0) {
-    close();
-    return;
-  }
-  switch (static_cast<quickui::Shortcut>(idx)) {
-    case quickui::Shortcut::Dark:  // Dark mode (inverted output polarity, applied to the whole UI)
-      SETTINGS.screenInverted = SETTINGS.screenInverted ? 0 : 1;
-      SETTINGS.saveToFile();
-      // Inversion rewrites every pixel; take the clean waveform so the panel
-      // does not keep a ghost of the old polarity.
-      cleanRefreshPending = true;
-      requestUpdate();
-      break;
-    case quickui::Shortcut::Refresh:  // Ghost-cleanup refresh of the whole frame
-      // Refreshing with the panel still up would clean a frame the user is
-      // about to dismiss anyway: drop the panel first and let the repaint of
-      // the screen underneath carry the clean waveform instead.
-      renderer.promoteNextRefresh(HalDisplay::FULL_REFRESH);
-      close();
-      break;
-    case quickui::Shortcut::Rotate:
-      SETTINGS.orientation =
-          rotation::readerNext(int(renderer.getOrientation()), SETTINGS.rotationDirection != 0,
-                               SETTINGS.readerFourOrientations && activityManager.isReaderActivity());
-      SETTINGS.saveToFile();
-      {
-        RenderLock lock;
-        ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-        renderer.clearScreen();
-        panelBottom = 0;
-        backdropPainted = false;
-        resetUi();
-      }
-      cleanRefreshPending = true;
-      requestUpdate();
-      break;
-    case quickui::Shortcut::Light:
-      if (!Frontlight.present()) return;
-      toggleLight();
-      break;
-    case quickui::Shortcut::Warm:
-      if (!Frontlight.hasColorTemperature()) return;
-      toggleWarmth();
-      break;
-    case quickui::Shortcut::Bluetooth:
-      if (longPress) {
-        openBluetoothSettings();
-        return;
-      }
-      {
-        const bool hadBanner = quickui::hasBluetoothStatus(bluetoothState);
-        SETTINGS.ble.enabled = SETTINGS.ble.enabled ? 0 : 1;
-        if (!SETTINGS.ble.enabled)
-          bleturner::switchOff();
-        else
-          bleturner::requestConnect();
-        SETTINGS.saveToFile();
-        if (!SETTINGS.ble.enabled && hadBanner) {
-          // The parent restores its page when the expanded sheet closes.
-          close();
-          return;
-        }
-      }
-      {
-        RenderLock lock;
-        syncBluetoothState(bluetoothui::current(SETTINGS.ble));
-      }
-      requestUpdate();
-      return;
-    case quickui::Shortcut::Wifi:
-      if (longPress)
-        openWifiSettings();
-      else
-        toggleWifi();
-      break;
-    case quickui::Shortcut::KeySound:
-      if (!quickui::isShortcutSupported(quickui::Shortcut::KeySound)) return;
-      SETTINGS.keySound = SETTINGS.keySound ? 0 : 1;
-      SETTINGS.saveToFile();
-      if (SETTINGS.keySound) HalBuzzer::click(SETTINGS.buzzerVolume);
-      requestUpdate();
-      break;
-    case quickui::Shortcut::Tilt:
-      if (!quickui::isShortcutSupported(quickui::Shortcut::Tilt)) return;
-      SETTINGS.tiltPageTurn = SETTINGS.tiltPageTurn == CrossPointSettings::TILT_OFF
-                                  ? CrossPointSettings::TILT_NORMAL
-                                  : CrossPointSettings::TILT_OFF;
-      SETTINGS.saveToFile();
-      requestUpdate();
-      break;
-    case quickui::Shortcut::Screenshot:
-      persistLightSettings();
-      activityManager.requestScreenshot();
-      close();
-      return;
-    case quickui::Shortcut::Lock:
-      if (!BoardConfig::hasHomeKey()) return;
-      SETTINGS.touchScreenLocked = SETTINGS.touchScreenLocked ? 0 : 1;
-      mappedInput.swallowCurrentTouch();
-      mappedInput.resetHomeButtonInput();
-      SETTINGS.saveToFile();
-      close();
-      return;
-    case quickui::Shortcut::Sleep:
-      persistLightSettings();
-      powermenu::request(powermenu::Action::Sleep);
-      close();
-      return;
-    case quickui::Shortcut::Off:
-      persistLightSettings();
-      powermenu::request(powermenu::Action::Off);
-      close();
-      return;
-    case quickui::Shortcut::Restart:
-      persistLightSettings();
-      powermenu::request(powermenu::Action::Restart);
-      close();
-      return;
-    case quickui::Shortcut::Files:
-      persistLightSettings();
-      activityManager.goToFileBrowser();
-      return;
-    case quickui::Shortcut::Library:
-      persistLightSettings();
-      activityManager.goToLibrary();
-      return;
-    case quickui::Shortcut::ReadLater:
-      persistLightSettings();
-      activityManager.goToReadLater();
-      return;
-    case quickui::Shortcut::Transfer:
-      persistLightSettings();
-      activityManager.goToFileTransfer();
-      return;
-    case quickui::Shortcut::Stats:
-      persistLightSettings();
-      if (auto act = makeUniqueNoThrow<ReadingStatsActivity>(renderer, mappedInput))
-        activityManager.replaceActivity(std::move(act));
-      return;
-    case quickui::Shortcut::Games:
-      persistLightSettings();
-      shelf::openFolder(0, renderer, mappedInput);
-      return;
-    case quickui::Shortcut::Apps:
-      persistLightSettings();
-      shelf::openFolder(1, renderer, mappedInput);
-      return;
-    case quickui::Shortcut::Settings:
-      persistLightSettings();
-      activityManager.goToSettings();
-      return;
-    case quickui::Shortcut::UsbDrive:
-      persistLightSettings();
-      activityManager.goToUsbDrive();
-      return;
-    case quickui::Shortcut::AppShortcut0:
-    case quickui::Shortcut::AppShortcut1:
-    case quickui::Shortcut::AppShortcut2:
-    case quickui::Shortcut::AppShortcut3: {
-      const auto* entry = quickmenu::appShortcut(quickmenu::config(), static_cast<quickui::Shortcut>(idx));
-      if (!entry || !entry->title[0] || entry->folder >= shelf::folderCount()) return;
-      const auto& folder = shelf::folders()[entry->folder];
-      for (int n = 0; n < folder.count; ++n) {
-        if (!std::strcmp(folder.items[n].title, entry->title)) {
-          persistLightSettings();
-          shelf::openItem(entry->folder, n, renderer, mappedInput, shelf::LaunchOrigin::Home);
-          return;
-        }
-      }
-      return;
-    }
-    case quickui::Shortcut::Services:
-    case quickui::Shortcut::AppStore:
-    case quickui::Shortcut::Count:
-      break;
-  }
+void FrontlightPanelActivity::onQuickActionEvent(const fui::ActionEvent& event, void* user) {
+  static_cast<FrontlightPanelActivity*>(user)->activateQuickAction(event.value);
+}
+
+void FrontlightPanelActivity::onDismissEvent(const fui::ActionEvent&, void* user) {
+  static_cast<FrontlightPanelActivity*>(user)->close();
 }
 
 void FrontlightPanelActivity::adjustBrightness(const int delta) {
-  const int current = lightOn ? brightness : 0;
-  int next = current + delta;
-  if (next < MIN_BRIGHTNESS) next = MIN_BRIGHTNESS;
+  int next = static_cast<int>(brightness) + delta;
+  if (next < 0) next = 0;
   if (next > 100) next = 100;
-  if (next == current) return;
-  if (next) {
-    brightness = static_cast<uint8_t>(next);
-    Frontlight.setBrightness(brightness);
-  }
-  if (lightOn != (next > 0)) {
-    lightOn = next > 0;
-    lightOnChanged = true;
-    Frontlight.setOn(lightOn);
-  }
+  if (next == brightness) return;
+  brightness = static_cast<uint8_t>(next);
+  Frontlight.setBrightness(brightness);
+  Frontlight.setOn(true);
+  observedLightOn = true;
   requestUpdate();
 }
 
 void FrontlightPanelActivity::adjustWarmth(const int delta) {
-  const int current = lightOn ? warmth : 0;
-  int next = current + delta;
+  int next = static_cast<int>(warmth) + delta;
   if (next < 0) next = 0;
   if (next > 100) next = 100;
-  if (next == current) return;
+  if (next == warmth) return;
   warmth = static_cast<uint8_t>(next);
-  if (warmth) rememberedWarmth = warmth;
   Frontlight.setWarmth(warmth);
-  if (warmth && !lightOn) toggleLight();
   requestUpdate();
 }
 
 void FrontlightPanelActivity::toggleLight() {
-  app.clearTapFlash();
-  lightOn = !lightOn;
-  if (lightOn && brightness == 0) {
-    brightness = BRIGHTNESS_STEP;
-    Frontlight.setBrightness(brightness);
-  }
-  lightOnChanged = true;
-  Frontlight.setOn(lightOn);
+  Frontlight.setOn(!Frontlight.isOn());
+  observedLightOn = Frontlight.isOn();
   requestUpdate();
 }
 
-void FrontlightPanelActivity::toggleWarmth() {
-  app.clearTapFlash();
-  if (!Frontlight.hasColorTemperature()) return;
-  if (lightOn && warmth) {
-    rememberedWarmth = warmth;
-    warmth = 0;
-  } else {
-    warmth = rememberedWarmth;
-    if (!lightOn) toggleLight();
-  }
-  Frontlight.setWarmth(warmth);
+void FrontlightPanelActivity::toggleReaderTouchscreen() {
+  SETTINGS.disableReaderTouchscreen = SETTINGS.disableReaderTouchscreen ? 0 : 1;
+  BookActions::showTouchscreenToast(renderer, activityManager.isReaderActivity(),
+                                    BookActions::TouchscreenToggleSource::FrontlightDrawer);
   requestUpdate();
 }
-void FrontlightPanelActivity::close() { finish(); }
 
-void FrontlightPanelActivity::syncBluetoothState(const bluetoothui::State state) {
-  if (quickui::hasBluetoothStatus(bluetoothState) != quickui::hasBluetoothStatus(state)) resetUi();
-  bluetoothState = state;
+void FrontlightPanelActivity::close() {
+  FrontlightPanelResult result;
+  result.state = drawerState;
+  result.activeEpub = context.activeEpub;
+  result.ttfRenderingChanged = ttfRenderingChanged;
+  result.bookPath = context.bookPath;
+  setResult(ActivityResult(std::move(result)));
+  finish();
 }
 
-void FrontlightPanelActivity::openWifiSettings() {
-  persistLightSettings();
-  auto next = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false, WifiSelectionPurpose::Manage);
-  if (!next) {
-    LOG_ERR("QUICK", "OOM: Wi-Fi selection");
+void FrontlightPanelActivity::openReadingStats() {
+  if (!context.showReadingStatsAction || !SETTINGS.shouldTrackReadingStats()) return;
+  if (!context.readingStatsActivity && context.sourceActivity) {
+    context.readingStatsActivity = context.sourceActivity->createFrontlightReadingStatsActivity();
+  }
+  if (!context.readingStatsActivity) return;
+  startActivityForResult(std::move(context.readingStatsActivity), [this](const ActivityResult&) { close(); });
+}
+
+void FrontlightPanelActivity::openGlobalSettings() {
+  // A drawer over Settings must not end the outer screen's edit session.
+  const bool startedGlobalEdit = activityManager.beginGlobalSettingsEdit();
+  auto settings = makeUniqueNoThrow<SettingsActivity>(renderer, mappedInput, true, true);
+  if (!settings) {
+    LOG_ERR("LIGHT", "OOM opening Settings from frontlight panel");
+    if (startedGlobalEdit) activityManager.endGlobalSettingsEdit();
     return;
   }
-  suspendedForWifi = true;
-  startActivityForResult(std::move(next), [this](const ActivityResult&) {
-    RenderLock lock;
-    syncLightState(true);
-    wifiConnected = WiFi.status() == WL_CONNECTED;
-    wifiActive = wifiConnected || WiFi.getMode() != WIFI_MODE_NULL;
-    suspendedForWifi = false;
-    backdropPainted = false;
-    requestUpdate();
+  startActivityForResult(std::move(settings), [this, startedGlobalEdit](const ActivityResult& result) {
+    if (const auto* options = std::get_if<TtfRenderOptionsResult>(&result.data)) {
+      ttfRenderingChanged = ttfRenderingChanged || options->activeFamilyChanged;
+    }
+    if (startedGlobalEdit) activityManager.endGlobalSettingsEdit();
+    close();
   });
 }
 
-void FrontlightPanelActivity::openBluetoothSettings() {
-  persistLightSettings();
-  auto next = makeUniqueNoThrow<BleSettingsActivity>(renderer, mappedInput);
-  if (!next) {
-    LOG_ERR("QUICK", "OOM: Bluetooth settings");
-    return;
-  }
-  startActivityForResult(std::move(next), [this](const ActivityResult&) { close(); });
-}
-
-void FrontlightPanelActivity::openQuickSettingsConfig() {
-  // Option A: Open Settings directly instead of legacy CrossPlay QuickSettingsConfigActivity
-  persistLightSettings();
-  activityManager.goToSettings();
-}
-
-void FrontlightPanelActivity::toggleWifi() {
-  if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
-    wifiActive = false;
-    wifiConnected = false;
-    requestUpdate();
-    return;
-  }
-
-  WIFI_STORE.loadFromFile();
-  std::optional<WifiCredential> cred;
-  const std::string lastSsid = WIFI_STORE.getLastConnectedSsid();
-  if (!lastSsid.empty()) cred = WIFI_STORE.findCredential(lastSsid);
-  if (!cred.has_value() && WIFI_STORE.getCredentialCount() > 0) cred = WIFI_STORE.getCredentialAt(0);
-  if (!cred.has_value()) {
-    openWifiSettings();
-    return;
-  }
-
-  // Turn BLE off cleanly before starting STA so the main loop does not tear down
-  // Wi-Fi for an enabled BLE remote when the sheet closes.
-  if (SETTINGS.ble.enabled) {
-    SETTINGS.ble.enabled = 0;
-    bleturner::switchOff();
-    SETTINGS.saveToFile();
-    RenderLock lock;
-    syncBluetoothState(bluetoothui::current(SETTINGS.ble));
-  }
-
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true, true);
-  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
-  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  uint8_t mac[6] = {};
-  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-    char hostname[sizeof("CrossNext-") + 12];
-    std::snprintf(hostname, sizeof(hostname), "CrossNext-%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],
-                  mac[4], mac[5]);
-    WiFi.setHostname(hostname);
-  }
-  if (!cred->password.empty()) {
-    WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
-  } else {
-    WiFi.begin(cred->ssid.c_str());
-  }
-  wifiActive = true;
-  wifiConnected = WiFi.status() == WL_CONNECTED;
+void FrontlightPanelActivity::openSyncDialog() {
+  static constexpr std::array<StrId, 3> OPTIONS = {StrId::STR_SYNC_BOOK, StrId::STR_NEARBY_POSITION_SYNC,
+                                                   StrId::STR_SEND_NEARBY_BOOK};
+  drawerState.syncDialogOpen = true;
+  const bool canSyncBookProgress = FsHelpers::hasEpubExtension(context.bookPath);
+  const bool canSendBook = !context.bookPath.empty();
+  optionPopup.show(StrId::STR_SYNC_AND_TRANSFER, OPTIONS.data(), OPTIONS.size(), canSyncBookProgress ? 0 : 2,
+                   [this](const int index) {
+                     drawerState.syncDialogOpen = false;
+                     FrontlightPanelResult panelResult;
+                     panelResult.state = drawerState;
+                     panelResult.activeEpub = context.activeEpub;
+                     panelResult.bookPath = context.bookPath;
+                     if (index == 0) panelResult.action = FrontlightPanelAction::SyncProgress;
+                     if (index == 1) panelResult.action = FrontlightPanelAction::NearbyPositionSync;
+                     if (index == 2) panelResult.action = FrontlightPanelAction::SendNearbyBook;
+                     setResult(ActivityResult(std::move(panelResult)));
+                     finish();
+                   });
+  optionPopup.setDisabledOptions({!canSyncBookProgress, !canSyncBookProgress, !canSendBook});
+  optionPopup.setCancelCallback([this] { closeSyncDialog(); });
   requestUpdate();
 }
 
+void FrontlightPanelActivity::closeSyncDialog() {
+  drawerState.syncDialogOpen = false;
+  close();
+}
+
+void FrontlightPanelActivity::activateQuickAction(const int index) {
+  if (index < 0 || index >= 5) return;
+  if (index == 0 && !context.showReadingStatsAction) return;
+  drawerState.selectedAction = static_cast<int8_t>(index);
+  switch (index) {
+    case 0:
+      openReadingStats();
+      return;
+    case 1:
+      openSyncDialog();
+      return;
+    case 2:
+      SETTINGS.screenInverted = SETTINGS.screenInverted ? 0 : 1;
+      display.setInverted(SETTINGS.screenInverted != 0);
+      requestUpdate();
+      return;
+    case 3:
+      openGlobalSettings();
+      return;
+    case 4:
+      toggleReaderTouchscreen();
+      return;
+  }
+}
+
 bool FrontlightPanelActivity::handleHomeGesture() {
+  if (context.activeReaderBook) {
+    activityManager.goHome();
+    return true;
+  }
   close();
   return true;
 }
 
 void FrontlightPanelActivity::loop() {
-  const auto bluetooth = bluetoothui::current(SETTINGS.ble);
-  {
-    RenderLock lock(RenderLock::Mode::Try);
-    if (lock.ownsLock() && bluetoothState != bluetooth) {
-      syncBluetoothState(bluetooth);
-      requestUpdate();
-    }
-  }
-  if (brightness != std::max(MIN_BRIGHTNESS, Frontlight.brightness()) || warmth != Frontlight.warmth() ||
-      lightOn != Frontlight.isOn()) {
-    RenderLock lock;
-    syncLightState(false);
+  if (optionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
+
+  // A power-button shortcut can change the light globally while this panel is
+  // open. Keep the panel's state and eventual persistence in sync.
+  if (!context.showReaderDetails && observedLightOn != Frontlight.isOn()) {
+    observedLightOn = Frontlight.isOn();
     requestUpdate();
   }
-  if (mappedInput.sideButtonAction() == SideButtonAction::ToggleWarmth ||
-      mappedInput.homeButtonAction() == HomeButtonAction::ToggleFrontlight) {
-    RenderLock lock;
-    if (mappedInput.sideButtonAction() == SideButtonAction::ToggleWarmth)
-      toggleWarmth();
-    else
-      toggleLight();
-    persistLightSettings();
-    return;
-  }
-  int touchX = -1, touchY = -1;
-  const bool held = mappedInput.isScreenTouchHeld(touchX, touchY);
-  const bool moved = held && (touchX != lastTouchX || touchY != lastTouchY);
-  lastTouchX = held ? touchX : -1;
-  lastTouchY = held ? touchY : -1;
-  const auto touch = routeTouch(mappedInput, false, /*routeHeld=*/moved);
-  if (touch.routed) {
-    if (app.invalidated()) {
-      if (held)
-        sliderPaintPending = true;
-      else
-        requestUpdate();
-    }
-    if (sliderPaintPending && millis() - lastPanelPaint.load() >= 120) {
-      sliderPaintPending = false;
-      requestUpdate();
-    }
-    if (touch) {
-      if (touch.event.dragPermille >= 0) draggingSlider = true;
-      return;
-    }
-    // Swipe up dismisses the sheet, the way it was pulled down from the top
-    // edge. draggingSlider keeps a fast slider flick from closing it.
-    if (!draggingSlider && mappedInput.wasSwipe() == MappedInputManager::SwipeDir::Up) {
-      close();
-      return;
-    }
-    // panelBottom > 0 guards the frame the sheet opens in: the release that
-    // opened it (a status-bar tap) is still in the input snapshot when the panel
-    // runs its first loop(), and panelBottom is only known once render() has
-    // measured the layout — so at 0 that release read as "tapped below the
-    // sheet" and closed it again before it was ever drawn.
-    if (touch.snap.touchReleased && !draggingSlider && panelBottom > 0 && touch.snap.touchY >= panelBottom) {
-      close();
-      return;
-    }
-  }
-  if (draggingSlider) {
-    if (!touch.snap.touchHeld) {
-      draggingSlider = false;
-      sliderPaintPending = false;
-      requestUpdate();
-    }
+
+  const Rect homeButton = homeButtonRect();
+  if (context.activeReaderBook &&
+      mappedInput.wasTapInRect(homeButton.x, homeButton.y, homeButton.width, homeButton.height)) {
+    activityManager.goHome();
     return;
   }
 
-  const unsigned long pollInterval = (wifiActive && !wifiConnected) ? 400UL : 1000UL;
-  if (!touch.snap.touchHeld && millis() - lastClockPoll >= pollInterval) {
-    lastClockPoll = millis();
-    tm local{};
-    const auto now = std::time(nullptr);
-    const bool valid = (now > 0 && localtime_r(&now, &local) && local.tm_year >= 120) || halClock.localTime(local);
-    const int minute = valid ? local.tm_hour * 60 + local.tm_min : -1;
-    const bool connected = WiFi.status() == WL_CONNECTED;
-    const bool active = connected || WiFi.getMode() != WIFI_MODE_NULL;
-    RenderLock lock;
-    if (minute != shownMinute || wifiConnected != connected || wifiActive != active) {
-      shownMinute = minute;
-      wifiConnected = connected;
-      wifiActive = active;
-      requestUpdate();
+  if (DrawerHandle::wasDismissSwipe(mappedInput, drawerHandleRect, fui::SheetEdge::Top)) {
+    close();
+    return;
+  }
+
+  fui::InputSnapshot snap{};
+  if (uiReady) {
+    snap = touchSnapshotFrom(mappedInput);
+    if (snap.touchPressed || snap.touchHeld || snap.touchReleased) {
+      const auto event = app.route(snap);
+      if (app.invalidated()) requestUpdate();
+      if (event) {
+        if (event.dragPermille >= 0) draggingSlider = true;
+        return;
+      }
+    }
+    if (draggingSlider) {
+      // Drag ended (possibly off the slider): swallow the release's swipe so
+      // it can't double as the left-edge back gesture and close the panel.
+      if (!snap.touchHeld) draggingSlider = false;
+      return;
     }
   }
 
@@ -615,9 +351,11 @@ void FrontlightPanelActivity::loop() {
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    if (Frontlight.present()) toggleLight();
+    if (!context.showReaderDetails) toggleLight();
     return;
   }
+
+  if (context.showReaderDetails) return;
 
   buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Left},
                                        [this] { adjustBrightness(-BRIGHTNESS_STEP); });
@@ -625,116 +363,324 @@ void FrontlightPanelActivity::loop() {
                                        [this] { adjustBrightness(BRIGHTNESS_STEP); });
 }
 
-void FrontlightPanelActivity::panelScreen(UiScreen& screen, void* user) {
-  static_cast<FrontlightPanelActivity*>(user)->buildPanelScreen(screen);
-}
-void FrontlightPanelActivity::preparePanelModel() {
-  status.status.battery.label = nullptr;
-  GUI.applyHeaderStatus(renderer, status);
-  panelModel = {};
-  auto& model = panelModel;
-  tm local{};
-  const auto now = std::time(nullptr);
-  if ((now > 0 && localtime_r(&now, &local) && local.tm_year >= 120) || halClock.localTime(local)) {
-    std::snprintf(model.time, sizeof(model.time), "%02d:%02d", local.tm_hour, local.tm_min);
-    shownMinute = local.tm_hour * 60 + local.tm_min;
-  } else {
-    shownMinute = -1;
-  }
-  // Fixed 8-tile HelloStickyOS curated drawer (no leftover CrossPlay toggles or +Add Game bypass)
-  static constexpr quickui::Shortcut kHelloStickyDrawer[8] = {
-      quickui::Shortcut::Wifi,     quickui::Shortcut::KeySound, quickui::Shortcut::Dark,    quickui::Shortcut::Refresh,
-      quickui::Shortcut::Settings, quickui::Shortcut::UsbDrive, quickui::Shortcut::Restart, quickui::Shortcut::Sleep,
-  };
-  const auto& qm = quickmenu::config();
-  (void)qm;
-  quickui::Shortcut visible[quickui::kMaxItems]{};
-  int count = 0;
-  for (quickui::Shortcut s : kHelloStickyDrawer) {
-    if (quickui::isShortcutSupported(s) && count < quickui::kMaxItems) {
-      visible[count++] = s;
-    }
-  }
-  if (count <= 0) {
-    visible[0] = quickui::Shortcut::Dark;
-    count = 1;
-  }
-  model.row1Count = static_cast<uint8_t>(std::min(4, count));
-  for (int i = 0; i < model.row1Count; ++i) model.shortcuts[i] = static_cast<uint8_t>(visible[i]);
-  model.extraCount = static_cast<uint8_t>(std::max(0, count - 4));
-  for (int i = 0; i < model.extraCount; ++i) model.extraShortcuts[i] = static_cast<uint8_t>(visible[4 + i]);
-  for (int n = 0; n < quickui::kAppShortcutCount; ++n) {
-    const auto* entry = quickmenu::appShortcut(qm, static_cast<quickui::Shortcut>(quickmenu::kBaseCount + n));
-    if (!entry || !entry->title[0] || entry->folder >= shelf::folderCount()) continue;
-    const auto& folder = shelf::folders()[entry->folder];
-    for (int k = 0; k < folder.count; ++k) {
-      if (!std::strcmp(folder.items[k].title, entry->title)) {
-        model.appShortcuts[n] = {shelf::label(entry->title), folder.items[k].icon};
-        break;
-      }
-    }
-  }
-  model.plugins = SETTINGS.pluginsEnabled || !OPDS_STORE.hasServers();
-  model.bluetooth = bluetoothState;
-  model.wifiConnected = wifiConnected;
-  model.wifiActive = wifiActive;
-  model.keySoundOn = SETTINGS.keySound != 0;
-  model.tiltOn = SETTINGS.tiltPageTurn != CrossPointSettings::TILT_OFF;
-  model.brightness = lightOn ? brightness : 0;
-  model.warmth = lightOn ? warmth : 0;
-  model.rotateRight = SETTINGS.rotationDirection != 0;
-  model.battery = status.status.battery.percent;
-  model.charging = status.status.battery.charging;
-  model.light = Frontlight.present();
-  model.temperature = Frontlight.hasColorTemperature();
-  model.night = SETTINGS.screenInverted;
-  model.touch = mappedInput.hasTouch();
-  model.touchOn = !mappedInput.isTouchscreenLocked();
-  model.lightOn = lightOn;
-  model.shadeBackdrop = !backdropPainted;
+Rect FrontlightPanelActivity::homeButtonRect() const {
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+  return Rect{header.x + header.width - HEADER_BUTTON_WIDTH, header.y, HEADER_BUTTON_WIDTH, header.height};
 }
 
-void FrontlightPanelActivity::buildPanelScreen(UiScreen& screen) {
-  chrome::headerHeight = 0;
-  pixelui::FontScope fonts(uiTarget, renderer, I18N.getLanguage() != Language::EN);
-  uiTarget.setFont(fui::HEADER_CLOCK_FONT, UI_10_FONT_ID);
-  quickui::build(screen, panelModel, panelWork);
+int FrontlightPanelActivity::computePanelBottom() {
+  // Mirror buildPanelScreen's takeTop/spacer sequence so the frame, content
+  // margin, and dismiss threshold land on the same edge.
+  const auto tokens = uiThemeTokens(uiTarget);
+  const int16_t lh = uiTarget.lineHeight(tokens.bodyText.font);
+  int y = TouchHeaderBackButton::contentTop(renderer, mappedInput);
+  showChapterLine = showsBookProgress() && !context.bookDetails.chapter.empty();
+  if (context.showReaderDetails) {
+    const int16_t titleLh = uiTarget.lineHeight(tokens.titleText.font);
+    y += tokens.spaceLg * 2;
+    y += titleLh * static_cast<int>(readerTitleLines.size());
+    if (!readerTitleLines.empty()) y += tokens.spaceLg;
+    if (!context.bookDetails.chapter.empty() || !context.bookDetails.author.empty()) {
+      y += lh + tokens.spaceLg;
+    }
+    y += lh;
+    y += tokens.spaceLg * 3 + ACTION_BAR_HEIGHT;
+    const auto sheet = frontlightSheetProps();
+    return y + DrawerHandle::bandHeight(sheet);
+  }
+  // The warmth row adds one row, its label line, and one gap of each size.
+  const int warmthRows = static_cast<int>(Frontlight.hasColorTemperature());
+  const int rowCount = 2 + warmthRows;
+  const int largeGapCount = 3 + warmthRows;
+  const int smallGapCount = 1 + warmthRows;
+  const auto sheet = frontlightSheetProps();
+  const auto safe = uiTarget.deviceContext().safeArea;
+  const int maxBottom = renderer.getScreenHeight() - safe.bottom;
+  const auto bottom = [&] {
+    return y + bookSummaryHeight() + rowCount * panelRowHeight + warmthRows * lh + largeGapCount * panelSpaceLg +
+           smallGapCount * panelSpaceSm + ACTION_BAR_HEIGHT + DrawerHandle::bandHeight(sheet);
+  };
+  const int minRowHeight = std::max<int>(tokens.minTouchSize, lh);
+  const auto fit = [&] {
+    panelRowHeight = tokens.rowHeight;
+    panelSpaceSm = tokens.spaceSm;
+    panelSpaceLg = tokens.spaceLg;
+    // Preserve Large text, the action bar, and the close handle. Spend less on
+    // blank spacing first, then on the two-line list padding these single-line
+    // controls inherited from the shared theme.
+    while (bottom() > maxBottom && panelSpaceLg > 2) --panelSpaceLg;
+    while (bottom() > maxBottom && panelSpaceSm > 2) --panelSpaceSm;
+    while (bottom() > maxBottom && panelRowHeight > minRowHeight) --panelRowHeight;
+  };
+  fit();
+  // The chapter line is the only optional content; give it up before the
+  // handle would be pushed off screen.
+  if (bottom() > maxBottom && showChapterLine) {
+    showChapterLine = false;
+    fit();
+  }
+  return std::min(bottom(), maxBottom);
+}
+
+void FrontlightPanelActivity::prepareReaderDetailsLayout() {
+  readerTitleLines.clear();
+  if (!context.showReaderDetails || context.bookDetails.title.empty()) return;
+  const auto tokens = uiThemeTokens(uiTarget);
+  const int16_t sideInset = static_cast<int16_t>(tokens.spaceLg * 2);
+  const int width = std::max<int>(1, renderer.getScreenWidth() - sideInset * 2);
+  readerTitleLines = renderer.wrappedText(renderer.filenameFontId(uiScaleSpec().titleFontId),
+                                          context.bookDetails.title.c_str(), width, 2, EpdFontFamily::BOLD);
+}
+
+void FrontlightPanelActivity::drawReaderDetails(fui::Screen<20>& screen) {
+  FilenameUiFontScope fonts(uiTarget, renderer);
+  const auto& theme = screen.theme();
+  const fui::Insets sideInset{0, static_cast<int16_t>(theme.spaceLg * 2), 0, static_cast<int16_t>(theme.spaceLg * 2)};
+  screen.spacer(static_cast<int16_t>(theme.spaceLg * 2));
+
+  fui::TextStyle title = theme.titleText;
+  title.bold = true;
+  title.align = fui::TextAlign::Center;
+  const int16_t titleLh = screen.target().lineHeight(title.font);
+  for (const std::string& line : readerTitleLines) {
+    screen.target().text(screen.takeTop(titleLh).inset(sideInset), line.c_str(), title);
+  }
+  if (!readerTitleLines.empty()) screen.spacer(theme.spaceLg);
+
+  const char* subtitle =
+      !context.bookDetails.chapter.empty() ? context.bookDetails.chapter.c_str() : context.bookDetails.author.c_str();
+  fui::TextStyle body = theme.bodyText;
+  body.align = fui::TextAlign::Center;
+  const int16_t bodyLh = screen.target().lineHeight(body.font);
+  if (subtitle[0] != '\0') {
+    const std::string visible = renderer.truncatedText(renderer.filenameFontId(uiScaleSpec().bodyFontId), subtitle,
+                                                       screen.body().width - sideInset.left - sideInset.right);
+    screen.target().text(screen.takeTop(bodyLh, theme.spaceLg).inset(sideInset), visible.c_str(), body);
+  }
+
+  char progress[48];
+  std::snprintf(progress, sizeof(progress), "%d%% %s", context.bookDetails.progressPercent, tr(STR_COMPLETE));
+  screen.target().text(screen.takeTop(bodyLh).inset(sideInset), progress, body);
+  screen.spacer(static_cast<int16_t>(theme.spaceLg * 3));
+}
+
+void FrontlightPanelActivity::panelScreen(UiApp::ScreenType& screen, void* user) {
+  static_cast<FrontlightPanelActivity*>(user)->buildPanelScreen(screen);
+}
+
+void FrontlightPanelActivity::buildPanelScreen(UiApp::ScreenType& screen) {
+  const auto& theme = screen.theme();
+  const fui::SheetProps sheet = frontlightSheetProps();
+  const auto safe = screen.device().safeRect();
+  const fui::Rect sheetRect{safe.x, safe.y, safe.width,
+                            static_cast<int16_t>(std::max(0, std::min<int>(panelBottom, safe.bottom()) - safe.y))};
+  fui::sheet(screen.frame(), sheetRect, sheet);
+  // Body spans from below the header to the sheet's content edge. The grabber
+  // owns the remaining band at the bottom of this top-anchored drawer.
+  const fui::Rect sheetContent = fui::sheetContentRect(sheetRect, sheet);
+  drawerHandleRect = DrawerHandle::registerTap(screen.frame(), sheetContent, sheet, ACTION_DISMISS);
+  const int16_t bottomInset = static_cast<int16_t>(renderer.getScreenHeight() - sheetContent.bottom());
+  setUiContentMargin(
+      screen, renderer,
+      fui::Insets{static_cast<int16_t>(TouchHeaderBackButton::contentTop(renderer, mappedInput) + bookSummaryHeight()),
+                  0, bottomInset, 0});
+
+  const fui::Rect actionBar = screen.takeBottom(ACTION_BAR_HEIGHT);
+#ifdef SIMULATOR
+  simulatorActionBarTop = actionBar.y;
+#endif
+  const bool showStats = context.showReadingStatsAction;
+  const int16_t slotCount = showStats ? 5 : 4;
+  const int16_t slotWidth = static_cast<int16_t>(actionBar.width / slotCount);
+  const std::array<fui::BitmapRef, 5> icons = {
+      fui::bitmapFromIcon(icon_reading_stats_24), fui::bitmapFromIcon(icon_transfer_24),
+      fui::bitmapFromIcon(icon_tabler_moon_filled_24), fui::bitmapFromIcon(icon_sliders_horizontal_24),
+      fui::bitmapFromIcon(SETTINGS.disableReaderTouchscreen ? icon_device_tablet_off_24 : icon_device_tablet_24)};
+  for (int16_t slotIndex = 0; slotIndex < slotCount; ++slotIndex) {
+    const int16_t i = showStats ? slotIndex : slotIndex + 1;
+    const int16_t x = static_cast<int16_t>(actionBar.x + slotIndex * slotWidth);
+    const int16_t width = slotIndex == slotCount - 1 ? static_cast<int16_t>(actionBar.right() - x) : slotWidth;
+    const fui::Rect slot{x, actionBar.y, width, actionBar.height};
+    screen.frame().hit(slot, ACTION_QUICK, i);
+    screen.target().bitmap(slot, icons[static_cast<size_t>(i)], fui::BitmapMode::Center);
+  }
+  screen.target().fill(fui::Rect{actionBar.x, actionBar.y, actionBar.width, 1}, fui::Paint::solid(fui::Color::Black));
+
+  if (context.showReaderDetails) {
+    drawReaderDetails(screen);
+    return;
+  }
+
+  const int16_t lh = screen.target().lineHeight(theme.bodyText.font);
+  const int16_t rowH = panelRowHeight;
+  const fui::Insets sideInset{0, static_cast<int16_t>(theme.spaceLg * 2), 0, static_cast<int16_t>(theme.spaceLg * 2)};
+  char line[48];
+
+  screen.spacer(panelSpaceLg);
+
+  // Header row: "Brightness NN%" on the left, a tappable bulb icon on the right
+  // that toggles the light — `lightbulb` when on, `lightbulb-off` when off (the
+  // icon itself is the state indicator). Sharing a row with the label frees the
+  // whole bottom toggle row, shrinking the panel.
+  const fui::Rect headerRow = screen.takeTop(rowH, panelSpaceSm).inset(sideInset);
+  snprintf(line, sizeof(line), "%s  %u%%", tr(STR_BRIGHTNESS), static_cast<unsigned>(brightness));
+  const fui::BitmapRef lightIcon = fui::bitmapFromIcon(Frontlight.isOn() ? icon_lightbulb_28 : icon_lightbulb_off_28);
+  const int16_t iconW = static_cast<int16_t>(lightIcon.width);
+  const int16_t iconH = static_cast<int16_t>(lightIcon.height);
+  const fui::Rect iconRect{static_cast<int16_t>(headerRow.x + headerRow.width - iconW),
+                           static_cast<int16_t>(headerRow.y + (rowH - iconH) / 2), iconW, iconH};
+  const fui::Rect labelRect{headerRow.x, static_cast<int16_t>(headerRow.y + (rowH - lh) / 2),
+                            static_cast<int16_t>(headerRow.width - iconW - theme.spaceMd), lh};
+  screen.target().text(labelRect, line, theme.bodyText);
+  // Keep the visible glyph aligned to the content inset, but let its touch
+  // target fill the otherwise blank right edge and the adjacent row gaps.
+  // This makes the control more forgiving without reaching the brightness
+  // slider below.
+  const int16_t hitW = static_cast<int16_t>(iconW + panelSpaceLg * 4);
+  const fui::Rect hitRect{static_cast<int16_t>(headerRow.right() - hitW),
+                          static_cast<int16_t>(headerRow.y - panelSpaceSm),
+                          static_cast<int16_t>(hitW + sideInset.right), static_cast<int16_t>(rowH + panelSpaceSm * 2)};
+  screen.frame().hit(hitRect, ACTION_TOGGLE);
+  screen.target().bitmap(iconRect, lightIcon, fui::BitmapMode::Center);
+
+  addStepSlider(screen, screen.takeTop(rowH, panelSpaceLg).inset(sideInset), brightness, ACTION_BRIGHTNESS,
+                ACTION_BRIGHTNESS_STEP);
+
+  if (Frontlight.hasColorTemperature()) {
+    snprintf(line, sizeof(line), "%s  %u%%", tr(STR_WARMTH), static_cast<unsigned>(warmth));
+    screen.target().text(screen.takeTop(lh, panelSpaceSm).inset(sideInset), line, theme.bodyText);
+    addStepSlider(screen, screen.takeTop(rowH, panelSpaceLg).inset(sideInset), warmth, ACTION_WARMTH,
+                  ACTION_WARMTH_STEP);
+  }
+
+  screen.spacer(panelSpaceLg);
+#ifdef SIMULATOR
+  simulatorContentBottom = screen.contentRect().y;
+#endif
+}
+
+void FrontlightPanelActivity::drawHeader() {
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+
+  char date[32] = {};
+  const char* title = context.showReaderDetails ? "" : tr(STR_FRONTLIGHT);
+  int titleFontId = UI_12_FONT_ID;
+  if (context.showReaderDetails) {
+    if (formatHeaderDateText(date, sizeof(date))) title = date;
+    titleFontId = UI_10_FONT_ID;
+  } else if (context.activeReaderBook && !context.bookTitle.empty()) {
+    title = context.bookTitle.c_str();
+    titleFontId = renderer.filenameFontId(UI_10_FONT_ID);
+  } else if (formatHeaderDateText(date, sizeof(date))) {
+    title = date;
+    titleFontId = UI_10_FONT_ID;
+  }
+
+  // Reuse the normal header chrome so the drawer retains its separator, clock,
+  // and battery indicator. The date remains deliberately smaller than a page
+  // title, matching its secondary status role.
+  // The panel is a global overlay even when it was opened from a reader. Its
+  // clock and battery therefore follow the outside-reader visibility settings.
+  GUI.drawHeader(renderer, header, "", nullptr, false);
+  // Keep the title/date in the header's lower lane. The status chrome above
+  // owns the clock and battery, so centering across the whole header crowds it.
+  const int headerBottom = header.y + header.height;
+  const int titleY = headerBottom - HEADER_CONTENT_BOTTOM_GAP - renderer.getLineHeight(titleFontId);
+  const bool showBookTitle = !context.showReaderDetails && context.activeReaderBook && !context.bookTitle.empty();
+  if (showBookTitle) {
+    const auto tokens = uiThemeTokens(uiTarget);
+    const Rect homeButton = homeButtonRect();
+    const int titleX = header.x + tokens.headerSidePadding;
+    const int titleRight = homeButton.x - tokens.spaceSm;
+    const int titleWidth = std::max(0, titleRight - titleX);
+    const std::string visibleTitle = renderer.truncatedText(titleFontId, title, titleWidth, EpdFontFamily::BOLD);
+    renderer.drawText(titleFontId, titleX, titleY, visibleTitle.c_str(), true, EpdFontFamily::BOLD);
+  } else {
+    UITheme::drawCenteredText(renderer, header, titleFontId, titleY, title, true);
+  }
+
+  if (context.activeReaderBook) {
+    const Rect button = homeButtonRect();
+    uiTarget.bitmap(fui::Rect{static_cast<int16_t>(button.x + (button.width - HEADER_ICON_SIZE) / 2),
+                              static_cast<int16_t>(headerBottom - HEADER_CONTENT_BOTTOM_GAP - HEADER_ICON_SIZE),
+                              HEADER_ICON_SIZE, HEADER_ICON_SIZE},
+                    fui::bitmapFromIcon(icon_home_24), fui::BitmapMode::Center);
+  }
+}
+
+bool FrontlightPanelActivity::showsBookProgress() const {
+  return context.activeReaderBook && !context.showReaderDetails && !context.bookDetails.title.empty();
+}
+
+const char* FrontlightPanelActivity::bookSummaryChapter() const {
+  return showChapterLine ? context.bookDetails.chapter.c_str() : nullptr;
+}
+
+int FrontlightPanelActivity::bookSummaryHeight() const {
+  return showsBookProgress() ? ReaderBookSummary::height(renderer, bookSummaryChapter()) : 0;
+}
+
+void FrontlightPanelActivity::drawBookProgress() {
+  if (!showsBookProgress()) return;
+  const int y = TouchHeaderBackButton::contentTop(renderer, mappedInput);
+  char progress[96];
+  formatReaderBookProgress(progress, sizeof(progress), context.bookDetails.chapterPage,
+                           context.bookDetails.chapterPageCount, context.bookDetails.chapterPageCountEstimated,
+                           context.bookDetails.progressPercent);
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  ReaderBookSummary::draw(renderer, Rect{safe.x, y, safe.width, 0}, bookSummaryChapter(), progress);
+}
+
+void FrontlightPanelActivity::addStepSlider(UiApp::ScreenType& screen, const fui::Rect& row, const uint8_t value,
+                                            const fui::ActionId sliderAction, const fui::ActionId stepAction) {
+  const auto& theme = screen.theme();
+  const int16_t stepWidth = row.height;
+  const fui::Rect minusHit{row.x, row.y, stepWidth, row.height};
+  const fui::Rect plusHit{static_cast<int16_t>(row.right() - stepWidth), row.y, stepWidth, row.height};
+
+  fui::TextStyle glyph = theme.bodyText;
+  glyph.align = fui::TextAlign::Center;
+  const int16_t lineHeight = screen.target().lineHeight(glyph.font);
+  const int16_t glyphY = static_cast<int16_t>(row.y + (row.height - lineHeight) / 2);
+  screen.target().text(fui::Rect{minusHit.x, glyphY, stepWidth, lineHeight}, "-", glyph);
+  screen.target().text(fui::Rect{plusHit.x, glyphY, stepWidth, lineHeight}, "+", glyph);
+  screen.frame().hit(minusHit, stepAction, -1, fui::InputTouch);
+  screen.frame().hit(plusHit, stepAction, +1, fui::InputTouch);
+
+  fui::SliderProps slider;
+  slider.value = value;
+  slider.max = 100;
+  slider.action = sliderAction;
+  slider.inputMask = fui::InputTouch | fui::InputDrag;
+  const int16_t sideGap = static_cast<int16_t>(stepWidth + theme.spaceSm);
+  fui::slider(screen.frame(), row.inset(fui::Insets{0, sideGap, 0, sideGap}), slider);
 }
 
 void FrontlightPanelActivity::render(RenderLock&&) {
-  preparePanelModel();
-  const auto device = uiTarget.deviceContext();
-  const auto layout = quickui::layoutForRows(device, panelModel.light, panelModel.temperature, panelModel.touch,
-                                             quickui::hasBluetoothStatus(panelModel.bluetooth),
-                                             std::max(1, panelModel.tileRows()));
-  const bool full = !backdropPainted || cleanRefreshPending || paintedWidth != device.width ||
-                    paintedHeight != device.height || paintedOrientation != uint8_t(renderer.getOrientation()) ||
-                    paintedLightHeader != chrome::lightHeader || panelBottom != layout.bottom;
-  panelBottom = layout.bottom;
-  const auto dirty = quickui::dirtyRegion(paintedModel, panelModel, layout, device.width);
-  const auto previousClip = uiTarget.clipRect();
-  const bool partial = !full && uiTarget.setClipRect(dirty);
+  // Overlay drop-down: keep the framebuffer content (the reader/menu we opened
+  // over) intact below the panel; only the fitted panel is repainted. No full
+  // clearScreen — same as the theme popups draw over the current frame.
+  panelBottom = computePanelBottom();
+  uiReady = false;
+  renderUiApp(app, uiTarget);
+  uiReady = true;
+  drawHeader();
+  drawBookProgress();
 
-  // fui::sheet draws the card body, its bottom rule, and the grabber during
-  // renderUi(); the battery band at the card's top is part of the screen build.
-  renderUi();
-  if (partial) uiTarget.setClipRect(previousClip);
-  backdropPainted = true;
+  // The dialog is the topmost layer.
+  if (optionPopup.isActive()) optionPopup.render(renderer);
 
-  // A tile that rewrote the whole frame (night mode) re-drives every pixel
-  // once; ordinary repaints stay on the fast path. HALF: strong enough to
-  // flip the whole frame's polarity without the FULL waveform's blackout
-  // flash. Any faint residue clears with the panel's dedicated refresh tile
-  // or the next scheduled clean refresh.
-  if (partial)
-    renderer.displayWindow(dirty.x, dirty.y, dirty.width, dirty.height);
-  else
-    renderer.displayBuffer(cleanRefreshPending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
-  cleanRefreshPending = false;
-  paintedModel = panelModel;
-  paintedWidth = device.width;
-  paintedHeight = device.height;
-  paintedOrientation = uint8_t(renderer.getOrientation());
-  paintedLightHeader = chrome::lightHeader;
-  lastPanelPaint.store(millis());
+  renderer.displayBuffer();
 }
+
+#ifdef SIMULATOR
+freeink::ui::Rect FrontlightPanelActivity::simulatorQuickActionRect(const int index) const {
+  freeink::ui::Interaction hit;
+  for (int y = simulatorActionBarTop; y < renderer.getScreenHeight(); y += 4) {
+    for (int x = 0; x < renderer.getScreenWidth(); x += 4) {
+      if (app.hitPublished(x, y, ACTION_QUICK, hit) && hit.value == index) return hit.rect;
+    }
+  }
+  return {};
+}
+#endif

@@ -1,263 +1,661 @@
 #include "EpubReaderClippingListActivity.h"
 
-#include <BoardConfig.h>
-
 #include <GfxRenderer.h>
 #include <I18n.h>
-#include <Logging.h>
-#include <Memory.h>
 
 #include <algorithm>
+#include <cstdio>
 
-#include "ClippingStore.h"
-#include "DictionaryDefinitionActivity.h"
+#include "FilenameFontSystem.h"
 #include "MappedInputManager.h"
-#include "apps_local/readertext/ReaderSavedScreens.h"
-#include "apps_local/ui/PixelMenuTheme.h"
+#include "ReaderUtils.h"
+#include "activities/ActivityResult.h"
+#include "activities/home/FileBrowserActionActivity.h"
 #include "clippings/ClippingPreview.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
+#include "components/UIThemeTokens.h"
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
-#include "hellosticky/stationery_shell.h"
 
 namespace fui = freeink::ui;
 
 namespace {
+constexpr fui::ActionId ACTION_ROW = 1;
+constexpr int DETAIL_START_Y = 70;
+constexpr int DETAIL_SIDE_MARGIN = 20;
+constexpr int DETAIL_BOTTOM_RESERVE = 55;
+constexpr int DETAIL_LINE_GAP = 6;
+constexpr int TOUCH_DETAIL_BUTTON_HEIGHT = 52;
+constexpr int TOUCH_DETAIL_PAGE_LABEL_RESERVE = 24;
 
-constexpr int ENTER_DELETE_MODE_MS = 700;
-
-}  // namespace
-
-EpubReaderClippingListActivity::EpubReaderClippingListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                                               const std::shared_ptr<Epub>& book)
-    : UiListActivity("EpubReaderClippings", renderer, mappedInput, /*wantsTouchLongPress=*/true), book(book) {}
-
-void EpubReaderClippingListActivity::onEnter() {
-  UiListActivity::onEnter();
-  app.on(ACTION_USER, &EpubReaderClippingListActivity::onSavedAction, this);
-  initialListRender = true;
-  rebuildRows();
+Rect clippingHeaderRect(const GfxRenderer& renderer, const Rect& safe, const MappedInputManager& mappedInput) {
+  return TouchHeaderBackButton::headerRect(renderer, mappedInput, safe);
 }
 
-int EpubReaderClippingListActivity::listCount() const { return static_cast<int>(CLIPPINGS.clippingCount()); }
-
-const char* EpubReaderClippingListActivity::headerTitle() const { return tr(STR_VIEW_CLIPPINGS); }
-
-void EpubReaderClippingListActivity::rebuildRows() {
-  windowStart = -1;
-  windowCount = 0;
+Rect touchDetailOpenButtonRect(const Rect& safe, const ThemeMetrics& metrics) {
+  const int sidePadding = std::min(metrics.contentSidePadding, std::max(0, safe.width / 2 - 1));
+  return Rect{safe.x + sidePadding, safe.y + safe.height - metrics.verticalSpacing - TOUCH_DETAIL_BUTTON_HEIGHT,
+              std::max(1, safe.width - sidePadding * 2), TOUCH_DETAIL_BUTTON_HEIGHT};
 }
 
-void EpubReaderClippingListActivity::refreshRowWindow(const int start) {
-  const int total = listCount();
-  int clamped = std::max(0, start);
-  if (clamped > total - ROW_WINDOW) clamped = std::max(0, total - ROW_WINDOW);
-  if (clamped == windowStart) return;
-
-  windowCount = std::min(ROW_WINDOW, total - clamped);
-  for (int slot = 0; slot < windowCount; ++slot) {
-    const size_t clippingIndex = static_cast<size_t>(clamped + slot);
-    const Clipping* clipping = CLIPPINGS.clippingAt(clippingIndex);
-    previewLengths[slot] = 0;
-    previews[slot][0] = '\0';
-    if (!clipping || !CLIPPINGS.readClippingPreview(clippingIndex, previews[slot].data(), previews[slot].size(),
-                                                    previewLengths[slot])) {
-      LOG_ERR("CLIP", "Failed to read clipping %u", static_cast<unsigned>(clippingIndex));
+void buildOneLineSnippetText(const std::string& text, std::string& out) {
+  out.clear();
+  bool lastWasSpace = true;
+  for (size_t i = 0; i < text.size();) {
+    const size_t advance = clippingPreview::utf8SpaceLength(text.data() + i, text.size() - i);
+    if (advance != 0) {
+      if (!lastWasSpace) {
+        out += ' ';
+        lastWasSpace = true;
+      }
+      i += advance;
+      continue;
     }
 
-    fui::ListItem item;
-    item.label = previews[slot].data();
-    if (clipping)
-      std::snprintf(positions[slot].data(), positions[slot].size(), "%s · %u / %u", clipping->chapterTitle,
-                    clipping->startPage + 1, clipping->pageCount);
-    else
-      positions[slot][0] = 0;
-    item.subtitle = positions[slot].data();
-    item.value = ">";
-    item.icon = listIconFor(UIIcon::Bookmark, 32);
-    item.actionValue = static_cast<int16_t>(clippingIndex);
-    rowItems[slot] = item;
+    const char c = text[i++];
+    if (c == '\r' || c == '\n' || c == '\t') {
+      if (!lastWasSpace) {
+        out += ' ';
+        lastWasSpace = true;
+      }
+      continue;
+    }
+    out += c;
+    lastWasSpace = c == ' ';
   }
-  windowStart = clamped;
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
 }
 
-void EpubReaderClippingListActivity::openSelected() {
-  if (confirmPopup.isActive() || nav.selected < 0 || nav.selected >= listCount()) return;
-  const Clipping* clipping = CLIPPINGS.clippingAt(static_cast<size_t>(nav.selected));
-  if (!clipping) return;
-  const bool anchored = clipping->startOffset != UINT32_MAX && clipping->endOffset != UINT32_MAX;
-  if (!anchored) {
-    readSelected();
+size_t utf8CharLen(const std::string& text, const size_t index) {
+  const auto c = static_cast<unsigned char>(text[index]);
+  if ((c & 0x80) == 0) return 1;
+  if ((c & 0xE0) == 0xC0 && index + 1 < text.size()) return 2;
+  if ((c & 0xF0) == 0xE0 && index + 2 < text.size()) return 3;
+  if ((c & 0xF8) == 0xF0 && index + 3 < text.size()) return 4;
+  return 1;
+}
+
+void appendLongWordLines(const GfxRenderer& renderer, const int fontId, const std::string& word, const int maxWidth,
+                         std::vector<std::string>& out) {
+  // Measure in place and roll back on overflow so the line buffer grows to its
+  // high-water mark once instead of allocating two temporaries per character.
+  std::string line;
+  for (size_t i = 0; i < word.size();) {
+    const size_t charLen = utf8CharLen(word, i);
+    const size_t committedLen = line.size();
+    line.append(word, i, charLen);
+    if (committedLen > 0 && renderer.getTextWidth(fontId, line.c_str()) > maxWidth) {
+      line.resize(committedLen);
+      out.push_back(line);
+      line.assign(word, i, charLen);
+    }
+    i += charLen;
+  }
+  if (!line.empty()) out.push_back(line);
+}
+
+void appendWrappedWord(const GfxRenderer& renderer, const int fontId, const std::string& word, const int maxWidth,
+                       std::string& currentLine, std::vector<std::string>& out) {
+  if (word.empty()) return;
+
+  if (renderer.getTextWidth(fontId, word.c_str()) > maxWidth) {
+    if (!currentLine.empty()) {
+      out.push_back(currentLine);
+      currentLine.clear();
+    }
+    appendLongWordLines(renderer, fontId, word, maxWidth, out);
     return;
   }
-  ProgressChangeResult result;
-  result.spineIndex = clipping->spineIndex;
-  result.page = clipping->startPage;
-  result.hasVisibleTextOffset = true;
-  result.visibleTextOffset = clipping->startOffset;
-  setResult(std::move(result));
-  finish();
-}
 
-void EpubReaderClippingListActivity::readSelected() {
-  if (nav.selected < 0 || nav.selected >= listCount()) return;
-  const Clipping* clipping = CLIPPINGS.clippingAt(static_cast<size_t>(nav.selected));
-  std::string text;
-  if (!clipping || !CLIPPINGS.readClippingText(static_cast<size_t>(nav.selected), text)) return;
-  const std::string title = clipping->chapterTitle[0] != '\0' ? clipping->chapterTitle : tr(STR_CLIPPINGS);
-  auto detail = makeUniqueNoThrow<DictionaryDefinitionActivity>(renderer, mappedInput, title, std::move(text));
-  if (!detail) {
-    LOG_ERR("CLIP", "Failed to allocate clipping detail activity");
+  const std::string candidate = currentLine.empty() ? word : currentLine + " " + word;
+  if (renderer.getTextWidth(fontId, candidate.c_str()) <= maxWidth) {
+    currentLine = candidate;
     return;
   }
-  startActivityForResult(std::move(detail), [this](const ActivityResult&) { requestUpdate(); });
+
+  if (!currentLine.empty()) out.push_back(currentLine);
+  currentLine = word;
 }
 
-void EpubReaderClippingListActivity::activateIndex(const int index) {
-  if (confirmPopup.isActive() || index < 0 || index >= listCount()) return;
-  app.clearTapFlash();
-  nav.selected = index;
-  openSelected();
-}
+void buildWrappedDetailLines(const GfxRenderer& renderer, const int fontId, const std::string& text, const int maxWidth,
+                             std::vector<std::string>& out) {
+  out.clear();
+  if (maxWidth <= 0) return;
 
-void EpubReaderClippingListActivity::onRowLongPress(const int index) {
-  if (confirmPopup.isActive() || index < 0 || index >= listCount()) return;
-  app.clearTapFlash();
-  nav.selected = index;
-  showDeleteConfirmation();
-}
+  std::string currentLine;
+  size_t wordStart = 0;
+  while (wordStart < text.size()) {
+    while (wordStart < text.size() && text[wordStart] == ' ') {
+      wordStart++;
+    }
+    if (wordStart >= text.size()) break;
 
-void EpubReaderClippingListActivity::showDeleteConfirmation() {
-  if (listCount() == 0 || confirmPopup.isActive()) return;
-  confirmingDelete = true;
-  const char* options[] = {tr(STR_CANCEL), tr(STR_DELETE)};
-  confirmPopup.show(tr(STR_DELETE_CLIPPING_CONFIRM), options, 2, 0, [this](const int index) {
-    confirmingDelete = false;
-    if (index == 1) deleteSelected();
-    requestUpdate();
-  });
+    size_t wordEnd = wordStart;
+    while (wordEnd < text.size() && text[wordEnd] != ' ') {
+      wordEnd++;
+    }
+
+    appendWrappedWord(renderer, fontId, text.substr(wordStart, wordEnd - wordStart), maxWidth, currentLine, out);
+    wordStart = wordEnd;
+  }
+
+  if (!currentLine.empty()) out.push_back(currentLine);
+}
+}  // namespace
+
+EpubReaderClippingListActivity::EpubReaderClippingListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+    : Activity("EpubClippingList", renderer, mappedInput),
+      uiTarget(makeUiTarget(renderer)),
+      app(uiTarget, uiTarget.deviceContext()) {}
+
+void EpubReaderClippingListActivity::onEnter() {
+  Activity::onEnter();
+  {
+    RenderLock lock(*this);
+    filenameFontSystem.ensureLoaded(renderer);
+  }
+  selectedIndex = 0;
+  topIndex = 0;
+  visibleRows = 1;
+  uiReady = false;
+  initialListRender = true;
+  applySharedUiTheme(app, uiTarget);
+  app.on(ACTION_ROW, &EpubReaderClippingListActivity::onRowEvent, this);
+  app.setScreen(&EpubReaderClippingListActivity::listScreen, this);
+  detailText.reserve(CLIPPING_TEXT_MAX);
+  detailLines.reserve(32);
+  uiItems.resize(CLIPPINGS.clippingCount());
+  // At most 20 reusable 259-byte previews, instead of full text plus a copy per row.
+  for (size_t i = 0; i < std::min(CLIPPINGS.clippingCount(), CLIPPING_WINDOW_SIZE); ++i) {
+    uiLabels[i].reserve(clippingPreview::MAX_BYTES + clippingPreview::ELLIPSIS_BYTES);
+  }
   requestUpdate();
 }
 
-void EpubReaderClippingListActivity::deleteSelected() {
-  if (nav.selected < 0 || nav.selected >= listCount()) return;
-  if (!CLIPPINGS.removeClippingAt(static_cast<size_t>(nav.selected))) {
-    LOG_ERR("CLIP", "Failed to delete clipping %d", static_cast<int>(nav.selected));
-    return;
-  }
-  rebuildRows();
-  if (listCount() == 0) {
-    finish();
-    return;
-  }
-  if (nav.selected >= listCount()) nav.selected = listCount() - 1;
-  nav.follow(listCount());
+int EpubReaderClippingListActivity::getDetailTextWidth() const {
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  return std::max(1, safe.width - DETAIL_SIDE_MARGIN * 2);
 }
 
-bool EpubReaderClippingListActivity::handleCustomInput() {
-  if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return true;
-  if (confirmingDelete) {
-    confirmingDelete = false;
-    requestUpdate();
-    return true;
+int EpubReaderClippingListActivity::getDetailLinesPerPage() const {
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int lineStep = renderer.getLineHeight(renderer.filenameFontId(UI_10_FONT_ID)) + DETAIL_LINE_GAP;
+#if CROSSINK_APP_CAP_TOUCH
+  if (mappedInput.hasTouchHardware()) {
+    const Rect header = clippingHeaderRect(renderer, safe, mappedInput);
+    const Rect openButton = touchDetailOpenButtonRect(safe, metrics);
+    const int textStart = header.y + header.height + metrics.verticalSpacing;
+    const int textBottom = openButton.y - metrics.verticalSpacing - TOUCH_DETAIL_PAGE_LABEL_RESERVE;
+    return std::max(1, (textBottom - textStart) / std::max(1, lineStep));
   }
-  const auto swipe = mappedInput.wasSwipe();
-  if (swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Down) {
-    moveSelectionTo(readersaved::destination(nav.selected, listCount(), savedPageRows,
-                                             swipe == MappedInputManager::SwipeDir::Up ? 1 : -1));
-    return true;
-  }
-  return false;
+#endif
+  const int available = safe.height - DETAIL_START_Y - DETAIL_BOTTOM_RESERVE;
+  return std::max(1, available / std::max(1, lineStep));
 }
 
-bool EpubReaderClippingListActivity::handleButtons() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    finish();
-    return true;
+int EpubReaderClippingListActivity::getDetailPageCount() const {
+  if (detailLinesPerPage <= 0) return 1;
+  return std::max(1, static_cast<int>((detailLines.size() + detailLinesPerPage - 1) / detailLinesPerPage));
+}
+
+void EpubReaderClippingListActivity::closeDetail() {
+  detailMode = false;
+  detailPage = 0;
+  detailText.clear();
+  detailLines.clear();
+  detailLayoutWidth = 0;
+  detailLinesPerPage = 0;
+  requestUpdate();
+}
+
+void EpubReaderClippingListActivity::jumpToSelectedClipping() {
+  if (selectedIndex < 0 || selectedIndex >= static_cast<int>(CLIPPINGS.clippingCount())) return;
+
+  const Clipping* clipping = CLIPPINGS.clippingAt(static_cast<size_t>(selectedIndex));
+  if (!clipping) return;
+  setResult(ClippingJumpResult{clipping->spineIndex, clipping->startPage, clipping->pageCount, clipping->paragraphIndex,
+                               static_cast<uint16_t>(selectedIndex)});
+  finish();
+}
+
+void EpubReaderClippingListActivity::openSelectedDetail() {
+  if (selectedIndex < 0 || selectedIndex >= static_cast<int>(CLIPPINGS.clippingCount())) return;
+
+  std::string text;
+  text.reserve(CLIPPING_TEXT_MAX);
+  if (!CLIPPINGS.readClippingText(static_cast<size_t>(selectedIndex), text)) {
+    text.clear();
   }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    if (mappedInput.getHeldTime() > ENTER_DELETE_MODE_MS) {
-      showDeleteConfirmation();
+  buildOneLineSnippetText(text, detailText);
+  detailMode = true;
+  detailPage = 0;
+  detailLayoutWidth = 0;
+  detailLinesPerPage = 0;
+  rebuildDetailLayoutIfNeeded();
+  requestUpdate();
+}
+
+void EpubReaderClippingListActivity::rebuildDetailLayoutIfNeeded() {
+  const int textWidth = getDetailTextWidth();
+  const int linesPerPage = getDetailLinesPerPage();
+  if (textWidth == detailLayoutWidth && linesPerPage == detailLinesPerPage && !detailLines.empty()) return;
+
+  buildWrappedDetailLines(renderer, renderer.filenameFontId(UI_10_FONT_ID), detailText, textWidth, detailLines);
+  if (detailLines.empty()) detailLines.push_back("");
+  detailLayoutWidth = textWidth;
+  detailLinesPerPage = linesPerPage;
+  detailPage = std::min(detailPage, getDetailPageCount() - 1);
+}
+
+void EpubReaderClippingListActivity::deleteSelectedClipping() {
+  if (selectedIndex < 0 || selectedIndex >= static_cast<int>(CLIPPINGS.clippingCount())) return;
+
+  if (!CLIPPINGS.removeClippingAt(static_cast<size_t>(selectedIndex))) return;
+
+  detailMode = false;
+  detailText.clear();
+  detailLines.clear();
+  detailLayoutWidth = 0;
+  detailLinesPerPage = 0;
+  if (CLIPPINGS.clippingCount() == 0) {
+    selectedIndex = 0;
+  } else if (selectedIndex >= static_cast<int>(CLIPPINGS.clippingCount())) {
+    selectedIndex = static_cast<int>(CLIPPINGS.clippingCount()) - 1;
+  }
+  topIndex = followListSelection(selectedIndex, topIndex, visibleRows, static_cast<int>(CLIPPINGS.clippingCount()));
+  uiItems.resize(CLIPPINGS.clippingCount());
+  requestUpdate();
+}
+
+void EpubReaderClippingListActivity::showClippingActionMenu(const bool ignoreInitialConfirmRelease) {
+  if (selectedIndex < 0 || selectedIndex >= static_cast<int>(CLIPPINGS.clippingCount())) return;
+
+  const Clipping* selectedClipping = CLIPPINGS.clippingAt(static_cast<size_t>(selectedIndex));
+  if (!selectedClipping) return;
+  const char* title = selectedClipping->chapterTitle[0] != '\0' ? selectedClipping->chapterTitle : tr(STR_CLIPPINGS);
+  const uint16_t selectedSpineIndex = selectedClipping->spineIndex;
+  const uint16_t selectedStartPage = selectedClipping->startPage;
+  const uint16_t selectedStartWordIndex = selectedClipping->startWordIndex;
+  const uint32_t selectedTimestamp = selectedClipping->timestamp;
+  std::vector<FileBrowserActionActivity::MenuItem> items;
+  items.reserve(1);
+  items.push_back({FileBrowserAction::Delete, StrId::STR_DELETE});
+
+  startActivityForResult(
+      std::make_unique<FileBrowserActionActivity>(renderer, mappedInput, title, std::move(items),
+                                                  ignoreInitialConfirmRelease),
+      [this, selectedSpineIndex, selectedStartPage, selectedStartWordIndex,
+       selectedTimestamp](const ActivityResult& result) {
+        longPressConfirmHandled = false;
+        if (result.isCancelled) {
+          requestUpdate();
+          return;
+        }
+
+        const auto* actionResult = std::get_if<FileBrowserActionResult>(&result.data);
+        if (!actionResult || static_cast<FileBrowserAction>(actionResult->action) != FileBrowserAction::Delete) {
+          requestUpdate();
+          return;
+        }
+
+        for (size_t i = 0; i < CLIPPINGS.clippingCount(); ++i) {
+          const Clipping* clipping = CLIPPINGS.clippingAt(i);
+          if (!clipping) continue;
+          if (clipping->spineIndex == selectedSpineIndex && clipping->startPage == selectedStartPage &&
+              clipping->startWordIndex == selectedStartWordIndex && clipping->timestamp == selectedTimestamp) {
+            selectedIndex = static_cast<int>(i);
+            deleteSelectedClipping();
+            return;
+          }
+        }
+        requestUpdate();
+      });
+}
+
+void EpubReaderClippingListActivity::loop() {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const Rect header = clippingHeaderRect(renderer, safe, mappedInput);
+  if (TouchHeaderBackButton::wasTapped(mappedInput, header)) {
+    if (detailMode) {
+      closeDetail();
     } else {
-      openSelected();
+      ActivityResult result;
+      result.isCancelled = true;
+      setResult(std::move(result));
+      finish();
     }
-    return true;
+    return;
   }
-  return false;
-}
-
-void EpubReaderClippingListActivity::drawChrome() {
-  if (BoardConfig::isSticky()) hellosticky::stationery::mappedCompactHeader(renderer, tr(STR_VIEW_CLIPPINGS), "‹ Book");
-  else pixelui::drawHeader(renderer, tr(STR_VIEW_CLIPPINGS), I18N.getLanguage() != Language::EN);
-}
-void EpubReaderClippingListActivity::onSavedAction(const fui::ActionEvent& event, void* user) {
-  auto& self = *static_cast<EpubReaderClippingListActivity*>(user);
-  if (self.confirmPopup.isActive()) return;
-  self.app.clearTapFlash();
-  if (event.value == readersaved::Done) {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    if (detailMode) {
+      closeDetail();
+      return;
+    }
     ActivityResult result;
     result.isCancelled = true;
-    self.setResult(std::move(result));
-    self.finish();
+    setResult(std::move(result));
+    finish();
     return;
   }
-  self.moveSelectionTo(readersaved::destination(self.nav.selected, self.listCount(), self.savedPageRows,
-                                                event.value == readersaved::Previous ? -1 : 1));
+
+  if (CLIPPINGS.clippingCount() > 0 && !longPressConfirmHandled &&
+      mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+      mappedInput.getHeldTime() >= ReaderUtils::DELETE_HOLD_MS) {
+    longPressConfirmHandled = true;
+    showClippingActionMenu(true);
+    return;
+  }
+
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    if (longPressConfirmHandled) {
+      longPressConfirmHandled = false;
+      return;
+    }
+    if (CLIPPINGS.clippingCount() > 0 && selectedIndex >= 0 &&
+        selectedIndex < static_cast<int>(CLIPPINGS.clippingCount())) {
+      if (detailMode) {
+        jumpToSelectedClipping();
+      } else {
+        openSelectedDetail();
+      }
+    }
+    return;
+  }
+
+  const int total = static_cast<int>(CLIPPINGS.clippingCount());
+  if (total == 0) return;
+
+  if (detailMode) {
+    int touchX = 0;
+    int touchY = 0;
+    int detailTouchTop = safe.y + DETAIL_START_Y;
+    int detailTouchBottom = safe.y + safe.height - DETAIL_BOTTOM_RESERVE;
+#if CROSSINK_APP_CAP_TOUCH
+    if (mappedInput.hasTouchHardware()) {
+      const Rect openButton = touchDetailOpenButtonRect(safe, metrics);
+      if (mappedInput.wasTapInRect(openButton.x, openButton.y, openButton.width, openButton.height)) {
+        jumpToSelectedClipping();
+        return;
+      }
+      detailTouchTop = header.y + header.height + metrics.verticalSpacing;
+      detailTouchBottom = openButton.y;
+    }
+#endif
+    if (!longPressConfirmHandled && mappedInput.isScreenTouchLongPress(touchX, touchY, ReaderUtils::DELETE_HOLD_MS) &&
+        touchY >= detailTouchTop && touchY < detailTouchBottom) {
+      mappedInput.suppressNextTouchTap();
+      longPressConfirmHandled = true;
+      showClippingActionMenu(false);
+      return;
+    }
+    rebuildDetailLayoutIfNeeded();
+    const int detailPageCount = getDetailPageCount();
+    const auto swipe = mappedInput.wasSwipe();
+    if (swipe == MappedInputManager::SwipeDir::Up && detailPage < detailPageCount - 1) {
+      detailPage++;
+      requestUpdate();
+      return;
+    }
+    if (swipe == MappedInputManager::SwipeDir::Down && detailPage > 0) {
+      detailPage--;
+      requestUpdate();
+      return;
+    }
+    buttonNavigator.onNextRelease([this, detailPageCount] {
+      if (detailPage < detailPageCount - 1) {
+        detailPage++;
+        requestUpdate();
+      }
+    });
+    buttonNavigator.onPreviousRelease([this] {
+      if (detailPage > 0) {
+        detailPage--;
+        requestUpdate();
+      }
+    });
+    buttonNavigator.onNextContinuous([this, detailPageCount] {
+      if (detailPage < detailPageCount - 1) {
+        detailPage++;
+        requestUpdate();
+      }
+    });
+    buttonNavigator.onPreviousContinuous([this] {
+      if (detailPage > 0) {
+        detailPage--;
+        requestUpdate();
+      }
+    });
+    return;
+  }
+
+  if (uiReady) {
+    const fui::InputSnapshot snap = touchSnapshotFrom(mappedInput);
+    if (snap.touchPressed || snap.touchReleased) {
+      const auto event = app.route(snap);
+      if (app.invalidated()) requestUpdate();
+      if (event) return;
+    }
+  }
+
+  const auto swipe = mappedInput.wasSwipe();
+  if (swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Down) {
+    const int next = scrollListBy(topIndex, swipe == MappedInputManager::SwipeDir::Up ? visibleRows : -visibleRows,
+                                  visibleRows, total);
+    if (next != topIndex) {
+      topIndex = next;
+      requestUpdate();
+    } else if (swipe == MappedInputManager::SwipeDir::Down && topIndex == 0) {
+      // Match the physical Previous button: the touch gesture for the previous
+      // list page wraps from the first clipping to the last one.
+      selectedIndex = total - 1;
+      topIndex = followListSelection(selectedIndex, topIndex, visibleRows, total);
+      requestUpdate();
+    }
+    return;
+  }
+
+  const auto moveSelection = [this, total](const int next) {
+    selectedIndex = next;
+    topIndex = followListSelection(selectedIndex, topIndex, visibleRows, total);
+    requestUpdate();
+  };
+  buttonNavigator.onNextRelease(
+      [this, total, &moveSelection] { moveSelection(ButtonNavigator::nextIndex(selectedIndex, total)); });
+  buttonNavigator.onPreviousRelease(
+      [this, total, &moveSelection] { moveSelection(ButtonNavigator::previousIndex(selectedIndex, total)); });
+  buttonNavigator.onNextContinuous([this, total, &moveSelection] {
+    moveSelection(ButtonNavigator::nextPageIndex(selectedIndex, total, visibleRows));
+  });
+  buttonNavigator.onPreviousContinuous([this, total, &moveSelection] {
+    moveSelection(ButtonNavigator::previousPageIndex(selectedIndex, total, visibleRows));
+  });
 }
 
-void EpubReaderClippingListActivity::navigateButtons() {
-  buttonNavigator.onNextPress([this] { moveSelectionTo(ButtonNavigator::nextIndex(nav.selected, listCount())); });
-  buttonNavigator.onPreviousPress(
-      [this] { moveSelectionTo(ButtonNavigator::previousIndex(nav.selected, listCount())); });
-  buttonNavigator.onNextContinuous(
-      [this] { moveSelectionTo(readersaved::destination(nav.selected, listCount(), savedPageRows, 1)); });
-  buttonNavigator.onPreviousContinuous(
-      [this] { moveSelectionTo(readersaved::destination(nav.selected, listCount(), savedPageRows, -1)); });
+void EpubReaderClippingListActivity::onRowEvent(const fui::ActionEvent& event, void* user) {
+  auto* self = static_cast<EpubReaderClippingListActivity*>(user);
+  if (event.value < 0 || event.value >= static_cast<int16_t>(CLIPPINGS.clippingCount())) return;
+  self->selectedIndex = event.value;
+  if (event.longPress) {
+    self->app.clearTapFlash();
+    self->showClippingActionMenu(false);
+    return;
+  }
+  self->app.clearTapFlash();
+  self->openSelectedDetail();
 }
 
-void EpubReaderClippingListActivity::buildScreen(UiScreen& screen) {
-  pixelui::FontScope fonts(uiTarget, renderer, I18N.getLanguage() != Language::EN);
-  uiTarget.setFont(4, UI_12_FONT_ID);
-  uiTarget.setFont(3, UI_10_FONT_ID);
-  readersaved::begin(screen, book ? book->getTitle().c_str() : "", book ? book->getAuthor().c_str() : "", listCount(),
-                     true);
-  const auto footer = readersaved::reserveFooter(screen);
-  if (!listCount()) {
+void EpubReaderClippingListActivity::listScreen(UiApp::ScreenType& screen, void* user) {
+  static_cast<EpubReaderClippingListActivity*>(user)->buildListScreen(screen);
+}
+
+void EpubReaderClippingListActivity::buildListScreen(UiApp::ScreenType& screen) {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  setUiContentMargin(screen, renderer,
+                     fui::Insets{static_cast<int16_t>(TouchHeaderBackButton::contentTop(renderer, mappedInput, safe.y)),
+                                 static_cast<int16_t>(renderer.getScreenWidth() - safe.x - safe.width),
+                                 static_cast<int16_t>(renderer.getScreenHeight() - safe.y - safe.height),
+                                 static_cast<int16_t>(safe.x)});
+  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+  const size_t count = CLIPPINGS.clippingCount();
+  if (count == 0) {
     screen.centeredText(tr(STR_NO_CLIPPINGS), screen.theme().bodyText);
-    readersaved::footer(screen, savedButton, footer, 1, 1, ACTION_USER);
     return;
   }
-  static fui::ListProps props;
-  props = {};
-  props.count = static_cast<uint16_t>(listCount());
+  FilenameUiFontScope fonts(uiTarget, renderer);
+  fui::ListProps props;
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch | fui::InputLongPress;
-  readersaved::rows(props);
-  const auto page = readersaved::project(nav.selected, listCount(), screen.body().height);
-  savedPageRows = page.capacity;
-  readersaved::slice(props, nav, page);
-  refreshRowWindow(page.first);
-  props.items = rowItems.data();
-  props.itemsWindowFirst = static_cast<uint16_t>(windowStart);
-  props.itemsWindowCount = static_cast<uint16_t>(windowCount);
-  props.partialTrailingRow = false;
+  props.inputMask = static_cast<uint16_t>(fui::InputTouch | fui::InputLongPress);
+  const fui::Rect bounds = screen.body();
+  const auto rows = configureUiList(props, screen.theme(), bounds, UiListRowType::WithSubtitle);
+  visibleRows = std::min(rows > 0 ? static_cast<int>(rows) : 1, static_cast<int>(CLIPPING_WINDOW_SIZE));
+  topIndex = scrollListBy(topIndex, 0, visibleRows, static_cast<int>(count));
+  const int end = std::min({static_cast<int>(count), static_cast<int>(uiItems.size()), topIndex + visibleRows});
+  for (int i = topIndex; i < end; ++i) {
+    const size_t slot = static_cast<size_t>(i - topIndex);
+    CLIPPINGS.readClippingPreview(static_cast<size_t>(i), uiLabels[slot]);
+    const Clipping* clipping = CLIPPINGS.clippingAt(static_cast<size_t>(i));
+    fui::ListItem& item = uiItems[static_cast<size_t>(i)];
+    item = fui::ListItem{};
+    item.label = uiLabels[slot].c_str();
+    if (clipping) item.subtitle = clipping->chapterTitle[0] != '\0' ? clipping->chapterTitle : tr(STR_UNKNOWN_CHAPTER);
+    item.actionValue = static_cast<int16_t>(i);
+  }
+
+  // Keep previews limited to the populated window while giving FreeInkUI the
+  // full count so its scroll indicator reflects the whole clipping list.
+  const int drawCount = std::max(0, end - topIndex);
+  props.items = uiItems.data() + topIndex;
+  props.itemsWindowFirst = static_cast<uint16_t>(topIndex);
+  props.itemsWindowCount = static_cast<uint16_t>(drawCount);
+  props.count = static_cast<uint16_t>(count);
+  props.selectedIndex = static_cast<int16_t>(selectedIndex);
+  props.topIndex = static_cast<uint16_t>(topIndex);
   screen.list(props);
-  fui::TextStyle hint;
-  hint.font = 3;
-  hint.maxLines = 2;
-  const auto body = screen.body();
-  auto hintBox = footer.hint;
-  hintBox.y =
-      std::min(int(hintBox.y), body.y + (page.end - page.first) * (readersaved::RowHeight + readersaved::RowGap) + 4);
-  if (!hintBox.empty()) screen.target().text(hintBox, tr(STR_SR_QUOTE_HINT), hint);
-  readersaved::footer(screen, savedButton, footer, page.number, page.total, ACTION_USER);
 }
 
-void EpubReaderClippingListActivity::render(RenderLock&& lock) {
-  if (initialListRender && listCount() > 0) {
-    GUI.drawLoadingScreen(renderer, tr(STR_LOADING_POPUP));
+void EpubReaderClippingListActivity::renderDetail() {
+  rebuildDetailLayoutIfNeeded();
+
+  // Front-button hints move to a different physical edge for each reader
+  // orientation. Keep all detail content inside the same safe area used by
+  // the list view so it cannot render beneath that hint band.
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const int contentX = safe.x;
+  const int contentWidth = safe.width;
+  const int contentY = safe.y;
+  const auto& metrics = UITheme::getInstance().getMetrics();
+
+  const char* chapter = tr(STR_CLIPPINGS);
+  const Clipping* selectedClipping =
+      selectedIndex >= 0 ? CLIPPINGS.clippingAt(static_cast<size_t>(selectedIndex)) : nullptr;
+  if (selectedClipping && selectedClipping->chapterTitle[0] != '\0') {
+    chapter = selectedClipping->chapterTitle;
+  }
+
+  int textStartY = DETAIL_START_Y + contentY;
+#if CROSSINK_APP_CAP_TOUCH
+  const bool showTouchControls = mappedInput.hasTouchHardware();
+  Rect openButton{};
+  if (showTouchControls) {
+    const Rect header = clippingHeaderRect(renderer, safe, mappedInput);
+    FilenameUiFontScope fonts(uiTarget, renderer);
+    TouchHeaderBackButton::draw(renderer, uiTarget, header, chapter, true);
+    textStartY = header.y + header.height + metrics.verticalSpacing;
+    openButton = touchDetailOpenButtonRect(safe, metrics);
+  } else
+#endif
+  {
+    const std::string title = renderer.truncatedText(renderer.filenameFontId(UI_12_FONT_ID), chapter,
+                                                     contentWidth - DETAIL_SIDE_MARGIN * 2, EpdFontFamily::BOLD);
+    const int titleX = contentX + (contentWidth - renderer.getTextWidth(renderer.filenameFontId(UI_12_FONT_ID),
+                                                                        title.c_str(), EpdFontFamily::BOLD)) /
+                                      2;
+    renderer.drawText(renderer.filenameFontId(UI_12_FONT_ID), titleX, 15 + contentY, title.c_str(), true,
+                      EpdFontFamily::BOLD);
+  }
+
+  const int lineStep = renderer.getLineHeight(renderer.filenameFontId(UI_10_FONT_ID)) + DETAIL_LINE_GAP;
+  const int textX = contentX + DETAIL_SIDE_MARGIN;
+  const int firstLine = detailPage * detailLinesPerPage;
+  const int lastLine = std::min(static_cast<int>(detailLines.size()), firstLine + detailLinesPerPage);
+  int y = textStartY;
+  for (int i = firstLine; i < lastLine; i++) {
+    renderer.drawText(renderer.filenameFontId(UI_10_FONT_ID), textX, y, detailLines[i].c_str());
+    y += lineStep;
+  }
+
+  const int detailPageCount = getDetailPageCount();
+  if (detailPageCount > 1) {
+    char pageBuf[16];
+    snprintf(pageBuf, sizeof(pageBuf), "%d/%d", detailPage + 1, detailPageCount);
+    const int pageLabelWidth = renderer.getTextWidth(SMALL_FONT_ID, pageBuf);
+    int pageLabelY = safe.y + safe.height - 35;
+#if CROSSINK_APP_CAP_TOUCH
+    if (showTouchControls) {
+      pageLabelY = openButton.y - metrics.verticalSpacing - renderer.getLineHeight(SMALL_FONT_ID);
+    }
+#endif
+    renderer.drawText(SMALL_FONT_ID, contentX + contentWidth - DETAIL_SIDE_MARGIN - pageLabelWidth, pageLabelY,
+                      pageBuf);
+  }
+
+#if CROSSINK_APP_CAP_TOUCH
+  if (showTouchControls) {
+    renderer.fillRectDither(openButton.x, openButton.y, openButton.width, openButton.height, Color::White);
+    renderer.drawRect(openButton.x, openButton.y, openButton.width, openButton.height, true);
+    const char* label = tr(STR_OPEN);
+    const int labelX =
+        openButton.x + (openButton.width - renderer.getTextWidth(UI_10_FONT_ID, label, EpdFontFamily::BOLD)) / 2;
+    const int labelY = openButton.y + (openButton.height - renderer.getLineHeight(UI_10_FONT_ID)) / 2;
+    renderer.drawText(UI_10_FONT_ID, labelX, labelY, label, true, EpdFontFamily::BOLD);
+    return;
+  }
+#endif
+
+  const auto labels =
+      mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_OPEN), detailPage > 0 ? tr(STR_DIR_UP) : "",
+                            detailPage < detailPageCount - 1 ? tr(STR_DIR_DOWN) : "");
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, true);
+}
+
+void EpubReaderClippingListActivity::render(RenderLock&&) {
+  renderer.clearScreen();
+
+  if (initialListRender && CLIPPINGS.clippingCount() > 0) {
+    // Publish feedback before app.render() reads and lays out the clipping previews.
+    // drawPopup flushes the framebuffer while this render still owns RenderLock.
+    GUI.drawPopup(renderer, tr(STR_LOADING));
+    renderer.clearScreen();
   }
   initialListRender = false;
-  UiListActivity::render(std::move(lock));
-  if (confirmPopup.processRender(renderer, mappedInput)) return;
+
+  if (detailMode) {
+    renderDetail();
+    renderer.displayBuffer();
+    return;
+  }
+
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const Rect header = clippingHeaderRect(renderer, safe, mappedInput);
+  if (mappedInput.hasTouchHardware()) {
+    TouchHeaderBackButton::draw(renderer, uiTarget, header, tr(STR_CLIPPINGS), true);
+  } else {
+    GUI.drawHeader(renderer, header, tr(STR_CLIPPINGS), nullptr, true);
+  }
+  uiReady = false;
+  renderUiApp(app, uiTarget);
+  uiReady = true;
+
+  const auto labels =
+      mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), CLIPPINGS.clippingCount() == 0 ? "" : tr(STR_OPEN),
+                            tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, true);
+  renderer.displayBuffer();
 }

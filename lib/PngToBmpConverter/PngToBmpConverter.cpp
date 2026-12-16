@@ -1,18 +1,19 @@
 #include "PngToBmpConverter.h"
 
-#include <Arduino.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <InflateStream.h>
 #include <Logging.h>
-#include <Memory.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 #include "BitmapHelpers.h"
+#include "Memory.h"
 
 // ============================================================================
 // IMAGE PROCESSING OPTIONS - Same as JpegToBmpConverter for consistency
@@ -76,17 +77,14 @@ enum PngFilter : uint8_t {
   PNG_FILTER_PAETH = 4,
 };
 
-void yieldDuringDecode(uint8_t& rowsSinceYield, uint32_t& lastYieldMs) {
+void yieldDuringDecode(uint8_t& rowsSinceYield) {
   if (++rowsSinceYield < 8) return;
   rowsSinceYield = 0;
-  const uint32_t now = millis();
-  if (now - lastYieldMs < 250) return;
-  lastYieldMs = now;
   vTaskDelay(1);
 }
 
 // Read a big-endian 32-bit value from file
-bool readBE32(HalFile& file, uint32_t& value) {
+bool readBE32(FsFile& file, uint32_t& value) {
   uint8_t buf[4];
   if (file.read(buf, 4) != 4) return false;
   value = (static_cast<uint32_t>(buf[0]) << 24) | (static_cast<uint32_t>(buf[1]) << 16) |
@@ -184,12 +182,98 @@ void writeBmpHeader2bit(Print& bmpOut, const int width, const int height) {
     bmpOut.write(i);
   }
 }
+
+struct OutputGeometry {
+  int outWidth;
+  int outHeight;
+  uint32_t scaleX_fp;
+  uint32_t scaleY_fp;
+  uint32_t srcXOffset_fp;
+  uint32_t srcYOffset_fp;
+  bool needsScaling;
+};
+
+static uint32_t fpPerOutputPixel(const uint64_t srcSpan_fp, const int outPixels) {
+  if (outPixels <= 0) return 65536;
+  const uint64_t value = srcSpan_fp / static_cast<uint64_t>(outPixels);
+  if (value == 0) return 1;
+  if (value > UINT32_MAX) return UINT32_MAX;
+  return static_cast<uint32_t>(value);
+}
+
+static OutputGeometry calculateOutputGeometry(const int srcWidth, const int srcHeight, const int targetWidth,
+                                              const int targetHeight, const bool crop) {
+  OutputGeometry geometry{srcWidth, srcHeight, 65536, 65536, 0, 0, false};
+  if (targetWidth <= 0 || targetHeight <= 0 || srcWidth <= 0 || srcHeight <= 0) {
+    return geometry;
+  }
+
+  if (crop) {
+    geometry.outWidth = targetWidth;
+    geometry.outHeight = targetHeight;
+
+    const uint64_t srcWidth_fp = static_cast<uint64_t>(srcWidth) << 16;
+    const uint64_t srcHeight_fp = static_cast<uint64_t>(srcHeight) << 16;
+    uint64_t cropWidth_fp = srcWidth_fp;
+    uint64_t cropHeight_fp = srcHeight_fp;
+    const int64_t sourceVsTarget =
+        static_cast<int64_t>(srcWidth) * targetHeight - static_cast<int64_t>(targetWidth) * srcHeight;
+
+    if (sourceVsTarget > 0) {
+      cropWidth_fp = (static_cast<uint64_t>(targetWidth) * static_cast<uint64_t>(srcHeight) << 16) / targetHeight;
+      if (cropWidth_fp > srcWidth_fp) cropWidth_fp = srcWidth_fp;
+      geometry.srcXOffset_fp = static_cast<uint32_t>((srcWidth_fp - cropWidth_fp) / 2);
+    } else if (sourceVsTarget < 0) {
+      cropHeight_fp = (static_cast<uint64_t>(targetHeight) * static_cast<uint64_t>(srcWidth) << 16) / targetWidth;
+      if (cropHeight_fp > srcHeight_fp) cropHeight_fp = srcHeight_fp;
+      geometry.srcYOffset_fp = static_cast<uint32_t>((srcHeight_fp - cropHeight_fp) / 2);
+    }
+
+    geometry.scaleX_fp = fpPerOutputPixel(cropWidth_fp, targetWidth);
+    geometry.scaleY_fp = fpPerOutputPixel(cropHeight_fp, targetHeight);
+    geometry.needsScaling = srcWidth != targetWidth || srcHeight != targetHeight || geometry.srcXOffset_fp != 0 ||
+                            geometry.srcYOffset_fp != 0;
+    return geometry;
+  }
+
+  if (srcWidth != targetWidth || srcHeight != targetHeight) {
+    const float scaleToFitWidth = static_cast<float>(targetWidth) / srcWidth;
+    const float scaleToFitHeight = static_cast<float>(targetHeight) / srcHeight;
+    const float scale = (scaleToFitWidth < scaleToFitHeight) ? scaleToFitWidth : scaleToFitHeight;
+
+    geometry.outWidth = static_cast<int>(srcWidth * scale);
+    geometry.outHeight = static_cast<int>(srcHeight * scale);
+    if (geometry.outWidth < 1) geometry.outWidth = 1;
+    if (geometry.outHeight < 1) geometry.outHeight = 1;
+
+    geometry.scaleX_fp = fpPerOutputPixel(static_cast<uint64_t>(srcWidth) << 16, geometry.outWidth);
+    geometry.scaleY_fp = fpPerOutputPixel(static_cast<uint64_t>(srcHeight) << 16, geometry.outHeight);
+    geometry.needsScaling = true;
+  }
+
+  return geometry;
+}
+
+static bool shouldContainAdaptive(const int srcWidth, const int srcHeight, const int targetWidth,
+                                  const int targetHeight) {
+  if (srcWidth <= 0 || srcHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+    return false;
+  }
+
+  constexpr int64_t kAspectTolerancePercent = 18;
+  const int64_t sourceScaledToTargetHeight = static_cast<int64_t>(srcWidth) * targetHeight;
+  const int64_t targetScaledToSourceHeight = static_cast<int64_t>(targetWidth) * srcHeight;
+  const int64_t diff = sourceScaledToTargetHeight > targetScaledToSourceHeight
+                           ? sourceScaledToTargetHeight - targetScaledToSourceHeight
+                           : targetScaledToSourceHeight - sourceScaledToTargetHeight;
+  return diff * 100 > targetScaledToSourceHeight * kAspectTolerancePercent;
+}
 }  // namespace
 
 // Context for streaming PNG decompression
 struct PngDecodeContext {
   InflateStream reader;
-  HalFile* file;
+  FsFile* file;
 
   // PNG image properties
   uint32_t width;
@@ -404,10 +488,9 @@ static void convertScanlineToGray(const PngDecodeContext& ctx, uint8_t* grayRow)
   }
 }
 
-bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                                   bool oneBit, bool crop, bool originalThresholds, bool gray8) {
-  LOG_DBG("PNG", "Converting PNG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
-
+bool PngToBmpConverter::pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetWidth, int targetHeight,
+                                                   bool oneBit, bool crop, bool adaptiveContain,
+                                                   ImageToneProfile toneProfile) {
   // Verify PNG signature
   uint8_t sig[8];
   if (pngFile.read(sig, 8) != 8 || memcmp(sig, PNG_SIGNATURE, 8) != 0) {
@@ -439,8 +522,6 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
 
   // Skip IHDR CRC
   pngFile.seekCur(4);
-
-  LOG_DBG("PNG", "Image: %ux%u, depth=%u, color=%u, interlace=%u", width, height, bitDepth, colorType, interlace);
 
   if (compression != 0 || filter != 0) {
     LOG_ERR("PNG", "Unsupported compression/filter method");
@@ -517,6 +598,8 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
   ctx.rawRowBytes = rawRowBytes;
   ctx.paletteSize = 0;
 
+  // These rows have the same lifetime, so one allocation avoids leaving small
+  // gaps in the constrained internal heap during image conversion.
   const size_t scanlineRowBytes = rawRowBytes;
   auto scanlineRows = makeUniqueNoThrow<uint8_t[]>(scanlineRowBytes * 2);
   if (!scanlineRows) {
@@ -558,54 +641,33 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
 
   if (!foundIdat) {
     LOG_ERR("PNG", "No IDAT chunk found");
-
     return false;
   }
 
   // Initialize streaming decompressor with 32KB window for back-reference history
   if (!ctx.reader.init(true)) {
     LOG_ERR("PNG", "Failed to init inflate stream");
-
     return false;
   }
   ctx.reader.setFill(pngIdatFillCallback, &ctx);
   // PNG IDAT data is zlib-wrapped (2-byte header + trailing adler32)
   ctx.reader.setZlibWrapped();
 
-  // Calculate output dimensions (same logic as JpegToBmpConverter)
-  int outWidth = width;
-  int outHeight = height;
-  uint32_t scaleX_fp = 65536;
-  uint32_t scaleY_fp = 65536;
-  bool needsScaling = false;
-
-  if (targetWidth > 0 && targetHeight > 0 &&
-      (static_cast<int>(width) != targetWidth || static_cast<int>(height) != targetHeight)) {
-    const float scaleToFitWidth = static_cast<float>(targetWidth) / width;
-    const float scaleToFitHeight = static_cast<float>(targetHeight) / height;
-    float scale = 1.0;
-    if (crop) {
-      scale = (scaleToFitWidth > scaleToFitHeight) ? scaleToFitWidth : scaleToFitHeight;
-    } else {
-      scale = (scaleToFitWidth < scaleToFitHeight) ? scaleToFitWidth : scaleToFitHeight;
-    }
-
-    outWidth = static_cast<int>(width * scale);
-    outHeight = static_cast<int>(height * scale);
-    if (outWidth < 1) outWidth = 1;
-    if (outHeight < 1) outHeight = 1;
-
-    scaleX_fp = (width << 16) / outWidth;
-    scaleY_fp = (height << 16) / outHeight;
-    needsScaling = true;
-
-    LOG_DBG("PNG", "Scaling %ux%u -> %dx%d (target %dx%d)", width, height, outWidth, outHeight, targetWidth,
-            targetHeight);
-  }
+  // Calculate output dimensions. Crop mode behaves like CSS object-fit: cover:
+  // scale to fill the requested box, then sample a centered source crop before dithering.
+  const bool containInsteadOfCrop =
+      crop && adaptiveContain &&
+      shouldContainAdaptive(static_cast<int>(width), static_cast<int>(height), targetWidth, targetHeight);
+  const bool cropOutput = crop && !containInsteadOfCrop;
+  const OutputGeometry geometry =
+      calculateOutputGeometry(static_cast<int>(width), static_cast<int>(height), targetWidth, targetHeight, cropOutput);
+  const int outWidth = geometry.outWidth;
+  const int outHeight = geometry.outHeight;
+  const bool needsScaling = geometry.needsScaling;
 
   // Write BMP header
   int bytesPerRow;
-  if ((gray8 || USE_8BIT_OUTPUT) && !oneBit) {
+  if (USE_8BIT_OUTPUT && !oneBit) {
     writeBmpHeader8bit(bmpOut, outWidth, outHeight);
     bytesPerRow = (outWidth + 3) / 4 * 4;
   } else if (oneBit) {
@@ -616,6 +678,8 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
     bytesPerRow = (outWidth * 2 + 31) / 32 * 4;
   }
 
+  // The encoded and grayscale rows are also used together for the whole
+  // conversion, so keep them in one automatically owned scratch allocation.
   const size_t rowScratchBytes = static_cast<size_t>(bytesPerRow) + static_cast<size_t>(width);
   auto rowScratch = makeUniqueNoThrow<uint8_t[]>(rowScratchBytes);
   if (!rowScratch) {
@@ -634,22 +698,19 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
     atkinson1BitDitherer = makeUniqueNoThrow<Atkinson1BitDitherer>(outWidth);
     if (!atkinson1BitDitherer || !atkinson1BitDitherer->isValid()) {
       LOG_ERR("PNG", "OOM: Atkinson1BitDitherer or row buffers");
-
       return false;
     }
-  } else if (!gray8 && !USE_8BIT_OUTPUT) {
+  } else if (!USE_8BIT_OUTPUT) {
     if (USE_ATKINSON) {
-      atkinsonDitherer = makeUniqueNoThrow<AtkinsonDitherer>(outWidth, originalThresholds);
+      atkinsonDitherer = makeUniqueNoThrow<AtkinsonDitherer>(outWidth, toneProfile);
       if (!atkinsonDitherer || !atkinsonDitherer->isValid()) {
         LOG_ERR("PNG", "OOM: AtkinsonDitherer or row buffers");
-
         return false;
       }
     } else if (USE_FLOYD_STEINBERG) {
-      fsDitherer = makeUniqueNoThrow<FloydSteinbergDitherer>(outWidth, originalThresholds);
+      fsDitherer = makeUniqueNoThrow<FloydSteinbergDitherer>(outWidth, toneProfile);
       if (!fsDitherer || !fsDitherer->isValid()) {
         LOG_ERR("PNG", "OOM: FloydSteinbergDitherer or row buffers");
-
         return false;
       }
     }
@@ -668,12 +729,11 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
       LOG_ERR("PNG", "OOM: scaling accumulators");
       return false;
     }
-    nextOutY_srcStart = scaleY_fp;
+    nextOutY_srcStart = geometry.srcYOffset_fp + geometry.scaleY_fp;
   }
 
   bool success = true;
   uint8_t rowsSinceYield = 0;
-  uint32_t lastYieldMs = millis();
 
   // Process each scanline
   for (uint32_t y = 0; y < height; y++) {
@@ -691,7 +751,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
       // Direct output (no scaling)
       memset(rowBuffer, 0, bytesPerRow);
 
-      if ((gray8 || USE_8BIT_OUTPUT) && !oneBit) {
+      if (USE_8BIT_OUTPUT && !oneBit) {
         for (int x = 0; x < outWidth; x++) {
           rowBuffer[x] = adjustPixel(grayRow[x]);
         }
@@ -725,12 +785,21 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
           fsDitherer->nextRow();
       }
       bmpOut.write(rowBuffer, bytesPerRow);
-      yieldDuringDecode(rowsSinceYield, lastYieldMs);
+      yieldDuringDecode(rowsSinceYield);
     } else {
+      const uint64_t srcY_fp = static_cast<uint64_t>(y + 1) << 16;
+      if (srcY_fp <= geometry.srcYOffset_fp) {
+        continue;
+      }
+
       // Area-averaging scaling (same as JpegToBmpConverter)
       for (int outX = 0; outX < outWidth; outX++) {
-        const int srcXStart = (static_cast<uint32_t>(outX) * scaleX_fp) >> 16;
-        const int srcXEnd = (static_cast<uint32_t>(outX + 1) * scaleX_fp) >> 16;
+        const uint64_t srcXStart_fp =
+            static_cast<uint64_t>(geometry.srcXOffset_fp) + static_cast<uint64_t>(outX) * geometry.scaleX_fp;
+        const uint64_t srcXEnd_fp =
+            static_cast<uint64_t>(geometry.srcXOffset_fp) + static_cast<uint64_t>(outX + 1) * geometry.scaleX_fp;
+        const int srcXStart = std::min(static_cast<int>(width) - 1, static_cast<int>(srcXStart_fp >> 16));
+        const int srcXEnd = std::min(static_cast<int>(width), static_cast<int>(srcXEnd_fp >> 16));
 
         int sum = 0;
         int count = 0;
@@ -749,14 +818,12 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
       }
 
       // Check if we've crossed into the next output row(s)
-      const uint32_t srcY_fp = static_cast<uint32_t>(y + 1) << 16;
-
       // Output all rows whose boundaries we've crossed (handles both up and downscaling)
       // For upscaling, one source row may produce multiple output rows
       while (srcY_fp >= nextOutY_srcStart && currentOutY < outHeight) {
         memset(rowBuffer, 0, bytesPerRow);
 
-        if ((gray8 || USE_8BIT_OUTPUT) && !oneBit) {
+        if (USE_8BIT_OUTPUT && !oneBit) {
           for (int x = 0; x < outWidth; x++) {
             const uint8_t gray = (rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0;
             rowBuffer[x] = adjustPixel(gray);
@@ -794,9 +861,10 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
 
         bmpOut.write(rowBuffer, bytesPerRow);
         currentOutY++;
-        yieldDuringDecode(rowsSinceYield, lastYieldMs);
+        yieldDuringDecode(rowsSinceYield);
 
-        nextOutY_srcStart = static_cast<uint32_t>(currentOutY + 1) * scaleY_fp;
+        nextOutY_srcStart = static_cast<uint32_t>(static_cast<uint64_t>(geometry.srcYOffset_fp) +
+                                                  static_cast<uint64_t>(currentOutY + 1) * geometry.scaleY_fp);
 
         // For upscaling: don't reset accumulators if next output row uses same source data
         // Only reset when we'll move to a new source row
@@ -806,7 +874,7 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
         }
         // Moving to next source row - reset accumulators
         memset(rowAccum.get(), 0, outWidth * sizeof(uint32_t));
-        memset(rowCount.get(), 0, static_cast<size_t>(outWidth) * sizeof(uint32_t));
+        memset(rowCount.get(), 0, outWidth * sizeof(uint32_t));
       }
     }
 
@@ -817,32 +885,18 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
   }
 
   if (success) {
-    LOG_DBG("PNG", "Successfully converted PNG to BMP");
   }
   return success;
 }
 
-bool PngToBmpConverter::pngFileToBmpStream(HalFile& pngFile, Print& bmpOut, bool crop, bool originalThresholds) {
+bool PngToBmpConverter::pngFileToBmpStream(FsFile& pngFile, Print& bmpOut, bool crop, ImageToneProfile toneProfile) {
   // Use runtime display dimensions (swapped for portrait cover sizing)
   const int targetWidth = display.getDisplayHeight();
   const int targetHeight = display.getDisplayWidth();
-  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetWidth, targetHeight, false, crop, originalThresholds);
+  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetWidth, targetHeight, false, crop, false, toneProfile);
 }
 
-bool PngToBmpConverter::pngFileToBmpStreamWithSize(HalFile& pngFile, Print& bmpOut, int targetMaxWidth,
-                                                   int targetMaxHeight) {
-  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, false);
-}
-
-bool PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(HalFile& pngFile, Print& bmpOut, int targetMaxWidth,
-                                                       int targetMaxHeight) {
-  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, true, true);
-}
-
-bool PngToBmpConverter::pngFileTo1BitBmpStreamFitWithin(HalFile& pngFile, Print& bmpOut, int maxWidth, int maxHeight) {
-  return pngFileToBmpStreamInternal(pngFile, bmpOut, maxWidth, maxHeight, true, false);
-}
-
-bool PngToBmpConverter::pngFileToGrayBmpStreamNative(HalFile& file, Print& out) {
-  return pngFileToBmpStreamInternal(file, out, 0, 0, false, false, false, true);
+bool PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(FsFile& pngFile, Print& bmpOut, int targetMaxWidth,
+                                                       int targetMaxHeight, bool adaptiveContain) {
+  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, true, true, adaptiveContain);
 }

@@ -1,13 +1,51 @@
-#include <gtest/gtest.h>
-
+#include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
 #include "lib/JsonParser/ReleaseJsonParser.h"
 
-namespace {
+static int testsPassed = 0;
+static int testsFailed = 0;
 
-const char* kRealisticPretty = R"({
+#define ASSERT_EQ(a, b)                                                           \
+  do {                                                                            \
+    auto _a = (a);                                                                \
+    auto _b = (b);                                                                \
+    if (_a != _b) {                                                               \
+      fprintf(stderr, "  FAIL: %s:%d: %s != expected\n", __FILE__, __LINE__, #a); \
+      testsFailed++;                                                              \
+      return;                                                                     \
+    }                                                                             \
+  } while (0)
+
+#define ASSERT_STREQ(a, b)                                                              \
+  do {                                                                                  \
+    const char* _a = (a);                                                               \
+    const char* _b = (b);                                                               \
+    if (strcmp(_a, _b) != 0) {                                                          \
+      fprintf(stderr, "  FAIL: %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, _a, _b); \
+      testsFailed++;                                                                    \
+      return;                                                                           \
+    }                                                                                   \
+  } while (0)
+
+#define ASSERT_TRUE(cond)                                                \
+  do {                                                                   \
+    if (!(cond)) {                                                       \
+      fprintf(stderr, "  FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      testsFailed++;                                                     \
+      return;                                                            \
+    }                                                                    \
+  } while (0)
+
+#define PASS() testsPassed++
+
+// ============================================================================
+// Realistic GitHub release JSON payloads
+// ============================================================================
+
+static const char* kRealisticPretty = R"({
   "url": "https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/12345",
   "assets_url": "https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/12345/assets",
   "upload_url": "https://uploads.github.com/repos/crosspoint-reader/crosspoint-reader/releases/12345/assets{?name,label}",
@@ -109,10 +147,11 @@ const char* kRealisticPretty = R"({
   }
 })";
 
-const char* kRealisticMinified =
+static const char* kRealisticMinified =
     R"({"url":"https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/12345","assets_url":"https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/12345/assets","id":12345,"author":{"login":"releasebot","id":99887766,"node_id":"MDQ6VXNlcjk5ODg3NzY2","type":"User","site_admin":false},"tag_name":"v2.4.1","target_commitish":"main","name":"CrossPoint Reader v2.4.1","draft":false,"prerelease":false,"assets":[{"url":"https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/assets/100001","id":100001,"name":"crosspoint-reader-v2.4.1-source.zip","uploader":{"login":"releasebot","id":99887766},"content_type":"application/zip","state":"uploaded","size":2048576,"download_count":42,"browser_download_url":"https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/crosspoint-reader-v2.4.1-source.zip"},{"url":"https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/assets/100002","id":100002,"name":"firmware.bin","uploader":{"login":"releasebot","id":99887766},"content_type":"application/octet-stream","state":"uploaded","size":1572864,"download_count":187,"browser_download_url":"https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/firmware.bin"},{"url":"https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/assets/100003","id":100003,"name":"checksums.sha256","uploader":{"login":"releasebot","id":99887766},"content_type":"text/plain","state":"uploaded","size":192,"download_count":15,"browser_download_url":"https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/checksums.sha256"}],"body":"## What's Changed\n\n* Fixed orientation crash","reactions":{"url":"https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/12345/reactions","total_count":5,"+1":3}})";
 
-void feedChunked(ReleaseJsonParser& p, const char* json, size_t chunkSize) {
+// Helper: feed JSON in fixed-size chunks
+static void feedChunked(ReleaseJsonParser& p, const char* json, size_t chunkSize) {
   size_t len = strlen(json);
   for (size_t off = 0; off < len; off += chunkSize) {
     size_t n = len - off < chunkSize ? len - off : chunkSize;
@@ -120,50 +159,68 @@ void feedChunked(ReleaseJsonParser& p, const char* json, size_t chunkSize) {
   }
 }
 
-}  // namespace
+static bool isX3X4FirmwareAsset(const char* assetName) { return strcmp(assetName, "firmware-x3-x4-v2.4.1.bin") == 0; }
 
-TEST(ReleaseJsonParser, RealisticPrettyPrinted) {
+// ============================================================================
+// Tests
+// ============================================================================
+
+void testRealisticPrettyPrinted() {
+  printf("testRealisticPrettyPrinted...\n");
+
   ReleaseJsonParser p;
   p.feed(kRealisticPretty, strlen(kRealisticPretty));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v2.4.1");
-  EXPECT_STREQ(p.getFirmwareUrl(),
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v2.4.1");
+  ASSERT_STREQ(p.getFirmwareUrl(),
                "https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/firmware.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 1572864u);
+  ASSERT_EQ(p.getFirmwareSize(), 1572864u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "");
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, RealisticMinified) {
+void testRealisticMinified() {
+  printf("testRealisticMinified...\n");
+
   ReleaseJsonParser p;
   p.feed(kRealisticMinified, strlen(kRealisticMinified));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v2.4.1");
-  EXPECT_STREQ(p.getFirmwareUrl(),
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v2.4.1");
+  ASSERT_STREQ(p.getFirmwareUrl(),
                "https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/firmware.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 1572864u);
+  ASSERT_EQ(p.getFirmwareSize(), 1572864u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, PrettyAndMinifiedAgree) {
+void testPrettyAndMinifiedAgree() {
+  printf("testPrettyAndMinifiedAgree...\n");
+
   ReleaseJsonParser pretty;
   pretty.feed(kRealisticPretty, strlen(kRealisticPretty));
 
   ReleaseJsonParser minified;
   minified.feed(kRealisticMinified, strlen(kRealisticMinified));
 
-  ASSERT_TRUE(pretty.foundTag());
-  ASSERT_TRUE(pretty.foundFirmware());
-  ASSERT_TRUE(minified.foundTag());
-  ASSERT_TRUE(minified.foundFirmware());
+  ASSERT_STREQ(pretty.getTagName(), minified.getTagName());
+  ASSERT_STREQ(pretty.getFirmwareUrl(), minified.getFirmwareUrl());
+  ASSERT_EQ(pretty.getFirmwareSize(), minified.getFirmwareSize());
 
-  EXPECT_STREQ(pretty.getTagName(), minified.getTagName());
-  EXPECT_STREQ(pretty.getFirmwareUrl(), minified.getFirmwareUrl());
-  EXPECT_EQ(pretty.getFirmwareSize(), minified.getFirmwareSize());
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, FirmwareNotFirstAsset) {
+void testFirmwareNotFirstAsset() {
+  printf("testFirmwareNotFirstAsset...\n");
+
+  // firmware.bin is the third of four assets
   const char* json = R"({
       "tag_name": "v1.0.0",
       "assets": [
@@ -177,14 +234,19 @@ TEST(ReleaseJsonParser, FirmwareNotFirstAsset) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v1.0.0");
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/firmware.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 987654u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v1.0.0");
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/firmware.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 987654u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, FieldOrderUrlBeforeName) {
+void testFieldOrderUrlBeforeName() {
+  printf("testFieldOrderUrlBeforeName...\n");
+
   const char* json = R"({
       "tag_name": "v3.0",
       "assets": [{
@@ -197,12 +259,17 @@ TEST(ReleaseJsonParser, FieldOrderUrlBeforeName) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/fw.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 2222u);
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 2222u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, FieldOrderSizeBeforeUrl) {
+void testFieldOrderSizeBeforeUrl() {
+  printf("testFieldOrderSizeBeforeUrl...\n");
+
   const char* json = R"({
       "tag_name": "v3.1",
       "assets": [{
@@ -215,12 +282,17 @@ TEST(ReleaseJsonParser, FieldOrderSizeBeforeUrl) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/fw2.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 3333u);
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw2.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 3333u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, FieldOrderNameFirst) {
+void testFieldOrderNameFirst() {
+  printf("testFieldOrderNameFirst...\n");
+
   const char* json = R"({
       "tag_name": "v3.2",
       "assets": [{
@@ -233,12 +305,116 @@ TEST(ReleaseJsonParser, FieldOrderNameFirst) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/fw3.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 4444u);
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw3.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 4444u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, AssetsBeforeTagName) {
+void testFirmwareSha256() {
+  printf("testFirmwareSha256...\n");
+
+  const char* json = R"({
+      "tag_name": "v3.3",
+      "assets": [{
+        "name": "firmware.bin",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "size": 5555,
+        "browser_download_url": "https://example.com/fw4.bin"
+      }]
+    })";
+
+  ReleaseJsonParser p;
+  p.feed(json, strlen(json));
+
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw4.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 5555u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+  printf("  passed\n");
+  PASS();
+}
+
+void testFirmwareGithubDigestSha256() {
+  printf("testFirmwareGithubDigestSha256...\n");
+
+  const char* json = R"({
+      "tag_name": "v3.4",
+      "assets": [{
+        "name": "firmware.bin",
+        "digest": "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "size": 6666,
+        "browser_download_url": "https://example.com/fw5.bin"
+      }]
+    })";
+
+  ReleaseJsonParser p;
+  p.feed(json, strlen(json));
+
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw5.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 6666u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210");
+
+  printf("  passed\n");
+  PASS();
+}
+
+void testFirmwareNonSha256DigestIgnored() {
+  printf("testFirmwareNonSha256DigestIgnored...\n");
+
+  const char* json = R"({
+      "tag_name": "v3.5",
+      "assets": [{
+        "name": "firmware.bin",
+        "digest": "sha512:fedcba9876543210",
+        "size": 7777,
+        "browser_download_url": "https://example.com/fw6.bin"
+      }]
+    })";
+
+  ReleaseJsonParser p;
+  p.feed(json, strlen(json));
+
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw6.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 7777u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "");
+
+  printf("  passed\n");
+  PASS();
+}
+
+void testCustomAssetMatcher() {
+  printf("testCustomAssetMatcher...\n");
+
+  const char* json = R"({
+      "tag_name": "v2.4.1",
+      "assets": [
+        {"name": "firmware-sticky-v2.4.1.bin", "browser_download_url": "https://example.com/sticky.bin", "size": 1234},
+        {"name": "firmware-x3-x4-v2.4.1.bin", "browser_download_url": "https://example.com/x3-x4.bin", "size": 4321}
+      ]
+    })";
+
+  ReleaseJsonParser p(isX3X4FirmwareAsset);
+  p.feed(json, strlen(json));
+
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v2.4.1");
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/x3-x4.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 4321u);
+
+  printf("  passed\n");
+  PASS();
+}
+
+void testAssetsBeforeTagName() {
+  printf("testAssetsBeforeTagName...\n");
+
   // tag_name appears after assets in the JSON
   const char* json = R"({
       "name": "Release",
@@ -253,51 +429,69 @@ TEST(ReleaseJsonParser, AssetsBeforeTagName) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v4.0");
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/fw.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 5555u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v4.0");
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 5555u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ChunkedFeedingSmallChunks) {
+void testChunkedFeedingRealisticSmallChunks() {
+  printf("testChunkedFeedingRealisticSmallChunks...\n");
+
+  // Simulate HTTP chunked transfer with small chunks (64 bytes)
   ReleaseJsonParser p;
   feedChunked(p, kRealisticPretty, 64);
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v2.4.1");
-  EXPECT_STREQ(p.getFirmwareUrl(),
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v2.4.1");
+  ASSERT_STREQ(p.getFirmwareUrl(),
                "https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/firmware.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 1572864u);
+  ASSERT_EQ(p.getFirmwareSize(), 1572864u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ChunkedFeedingByteByByte) {
+void testChunkedFeedingByteByByte() {
+  printf("testChunkedFeedingByteByByte...\n");
+
   ReleaseJsonParser p;
   feedChunked(p, kRealisticMinified, 1);
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v2.4.1");
-  EXPECT_EQ(p.getFirmwareSize(), 1572864u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v2.4.1");
+  ASSERT_EQ(p.getFirmwareSize(), 1572864u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ChunkedFeedingVariousChunkSizes) {
-  for (size_t chunkSize : {3u, 7u, 13u, 31u, 97u, 128u, 256u, 512u, 1024u}) {
+void testChunkedFeedingVariousChunkSizes() {
+  printf("testChunkedFeedingVariousChunkSizes...\n");
+
+  for (size_t chunkSize : {3, 7, 13, 31, 97, 128, 256, 512, 1024}) {
     ReleaseJsonParser p;
     feedChunked(p, kRealisticPretty, chunkSize);
 
-    EXPECT_TRUE(p.foundTag()) << "chunkSize=" << chunkSize;
-    EXPECT_TRUE(p.foundFirmware()) << "chunkSize=" << chunkSize;
-    EXPECT_STREQ(p.getTagName(), "v2.4.1") << "chunkSize=" << chunkSize;
-    EXPECT_STREQ(p.getFirmwareUrl(),
-                 "https://github.com/crosspoint-reader/crosspoint-reader/releases/download/v2.4.1/firmware.bin")
-        << "chunkSize=" << chunkSize;
-    EXPECT_EQ(p.getFirmwareSize(), 1572864u) << "chunkSize=" << chunkSize;
+    ASSERT_TRUE(p.foundTag());
+    ASSERT_TRUE(p.foundFirmware());
+    ASSERT_STREQ(p.getTagName(), "v2.4.1");
+    ASSERT_EQ(p.getFirmwareSize(), 1572864u);
   }
+
+  printf("  passed (9 chunk sizes)\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, MissingTagName) {
+void testMissingTagName() {
+  printf("testMissingTagName...\n");
+
   const char* json = R"({
       "name": "Some Release",
       "draft": false,
@@ -311,12 +505,17 @@ TEST(ReleaseJsonParser, MissingTagName) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_FALSE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "");
+  ASSERT_TRUE(!p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "");
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, MissingFirmwareBinAsset) {
+void testMissingFirmwareBinAsset() {
+  printf("testMissingFirmwareBinAsset...\n");
+
   const char* json = R"({
       "tag_name": "v1.0.0",
       "assets": [
@@ -328,88 +527,129 @@ TEST(ReleaseJsonParser, MissingFirmwareBinAsset) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v1.0.0");
-  EXPECT_STREQ(p.getFirmwareUrl(), "");
-  EXPECT_EQ(p.getFirmwareSize(), 0u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v1.0.0");
+  ASSERT_STREQ(p.getFirmwareUrl(), "");
+  ASSERT_EQ(p.getFirmwareSize(), 0u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, EmptyAssetsArray) {
+void testEmptyAssetsArray() {
+  printf("testEmptyAssetsArray...\n");
+
   const char* json = R"({"tag_name": "v1.0.0", "assets": []})";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, NoAssetsKey) {
+void testNoAssetsKey() {
+  printf("testNoAssetsKey...\n");
+
   const char* json = R"({"tag_name": "v1.0.0", "name": "Release"})";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, TruncatedBeforeTagValue) {
+void testTruncatedBeforeTagValue() {
+  printf("testTruncatedBeforeTagValue...\n");
+
   const char* json = R"({"tag_name": )";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_FALSE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
+  ASSERT_TRUE(!p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, TruncatedInsideTagValue) {
+void testTruncatedInsideTagValue() {
+  printf("testTruncatedInsideTagValue...\n");
+
   const char* json = R"({"tag_name": "v2.4)";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_FALSE(p.foundTag());
+  ASSERT_TRUE(!p.foundTag());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, TruncatedInsideAssetsArray) {
+void testTruncatedInsideAssetsArray() {
+  printf("testTruncatedInsideAssetsArray...\n");
+
   const char* json = R"({"tag_name": "v2.4.1", "assets": [{"name": "firm)";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_STREQ(p.getTagName(), "v2.4.1");
-  EXPECT_FALSE(p.foundFirmware());
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_STREQ(p.getTagName(), "v2.4.1");
+  ASSERT_TRUE(!p.foundFirmware());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, TruncatedAfterFirmwareName) {
+void testTruncatedAfterFirmwareName() {
+  printf("testTruncatedAfterFirmwareName...\n");
+
   // Found the name but connection dropped before URL/size
   const char* json = R"({"tag_name":"v1.0","assets":[{"name":"firmware.bin","browser_dow)";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, TruncatedRealisticJson) {
+void testTruncatedRealisticJson() {
+  printf("testTruncatedRealisticJson...\n");
+
+  // Truncate the realistic JSON at various points; none should crash
   std::string full(kRealisticPretty);
   for (size_t cutPoint : {10u, 50u, 100u, 200u, 500u, 1000u, 1500u, 2000u}) {
     if (cutPoint >= full.size()) continue;
 
     ReleaseJsonParser p;
     p.feed(full.c_str(), cutPoint);
+    // Just verify no crash; results depend on where we cut
     (void)p.foundTag();
     (void)p.foundFirmware();
   }
-  SUCCEED();
+
+  printf("  passed (no crashes on truncated realistic JSON)\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, NestedObjectsInAsset) {
+void testNestedObjectsInAsset() {
+  printf("testNestedObjectsInAsset...\n");
+
   // Asset with deeply nested "uploader" object -- should not confuse depth tracking
   const char* json = R"({
       "tag_name": "v5.0",
@@ -428,12 +668,17 @@ TEST(ReleaseJsonParser, NestedObjectsInAsset) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/fw5.bin");
-  EXPECT_EQ(p.getFirmwareSize(), 8888u);
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw5.bin");
+  ASSERT_EQ(p.getFirmwareSize(), 8888u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, NestedObjectsAtTopLevel) {
+void testNestedObjectsAtTopLevel() {
+  printf("testNestedObjectsAtTopLevel...\n");
+
   // Multiple nested objects at the top level before/after tag_name and assets
   const char* json = R"({
       "author": {"login": "dev", "id": 1, "nested": {"deep": true}},
@@ -446,13 +691,18 @@ TEST(ReleaseJsonParser, NestedObjectsAtTopLevel) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v6.0");
-  EXPECT_EQ(p.getFirmwareSize(), 1111u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v6.0");
+  ASSERT_EQ(p.getFirmwareSize(), 1111u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ArraysAtTopLevel) {
+void testArraysAtTopLevel() {
+  printf("testArraysAtTopLevel...\n");
+
   // A non-assets array at the top level should not interfere
   const char* json = R"({
       "tag_name": "v7.0",
@@ -463,53 +713,72 @@ TEST(ReleaseJsonParser, ArraysAtTopLevel) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v7.0");
-  EXPECT_EQ(p.getFirmwareSize(), 7070u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v7.0");
+  ASSERT_EQ(p.getFirmwareSize(), 7070u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ResetAndReuse) {
+void testResetAndReuse() {
+  printf("testResetAndReuse...\n");
+
   ReleaseJsonParser p;
 
   const char* json1 =
       R"({"tag_name":"v1.0","assets":[{"name":"firmware.bin","browser_download_url":"https://a","size":1}]})";
   p.feed(json1, strlen(json1));
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_STREQ(p.getTagName(), "v1.0");
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://a");
-  EXPECT_EQ(p.getFirmwareSize(), 1u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_STREQ(p.getTagName(), "v1.0");
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://a");
+  ASSERT_EQ(p.getFirmwareSize(), 1u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "");
 
   p.reset();
 
+  // Second document with different values
   const char* json2 =
       R"({"tag_name":"v2.0","assets":[{"name":"firmware.bin","browser_download_url":"https://b","size":2}]})";
   p.feed(json2, strlen(json2));
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_STREQ(p.getTagName(), "v2.0");
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://b");
-  EXPECT_EQ(p.getFirmwareSize(), 2u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_STREQ(p.getTagName(), "v2.0");
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://b");
+  ASSERT_EQ(p.getFirmwareSize(), 2u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "");
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ResetClearsState) {
+void testResetClearsState() {
+  printf("testResetClearsState...\n");
+
   ReleaseJsonParser p;
 
   const char* json =
       R"({"tag_name":"v1.0","assets":[{"name":"firmware.bin","browser_download_url":"https://a","size":100}]})";
   p.feed(json, strlen(json));
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
 
   p.reset();
 
-  EXPECT_FALSE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "");
-  EXPECT_STREQ(p.getFirmwareUrl(), "");
-  EXPECT_EQ(p.getFirmwareSize(), 0u);
+  ASSERT_TRUE(!p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "");
+  ASSERT_STREQ(p.getFirmwareUrl(), "");
+  ASSERT_EQ(p.getFirmwareSize(), 0u);
+  ASSERT_STREQ(p.getFirmwareSha256(), "");
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, PartialAssetNameMatch) {
+void testPartialAssetNameMatch() {
+  printf("testPartialAssetNameMatch...\n");
+
   // "firmware.bin.bak" should NOT match "firmware.bin"
   const char* json = R"({
       "tag_name": "v1.0",
@@ -522,11 +791,16 @@ TEST(ReleaseJsonParser, PartialAssetNameMatch) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_FALSE(p.foundFirmware());
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(!p.foundFirmware());
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, FirmwareBinExactMatch) {
+void testFirmwareBinExactMatch() {
+  printf("testFirmwareBinExactMatch...\n");
+
   // Only exact "firmware.bin" matches, not similar names
   const char* json = R"({
       "tag_name": "v1.0",
@@ -540,64 +814,17 @@ TEST(ReleaseJsonParser, FirmwareBinExactMatch) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://exact");
-  EXPECT_EQ(p.getFirmwareSize(), 200u);
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getFirmwareUrl(), "https://exact");
+  ASSERT_EQ(p.getFirmwareSize(), 200u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ConfiguredFirmwareNameMatch) {
-  const char* json = R"({
-      "tag_name": "1.6.1",
-      "assets": [
-        {"name": "firmware-x4pro.bin", "browser_download_url": "https://legacy", "size": 100},
-        {"name": "crosspoint-1.6.1-sticky.bin", "browser_download_url": "https://sticky", "size": 200},
-        {"name": "crosspoint-1.6.1-x4pro.bin", "browser_download_url": "https://x4pro", "size": 300}
-      ]
-    })";
+void testLargeSize() {
+  printf("testLargeSize...\n");
 
-  ReleaseJsonParser p;
-  p.setFirmwareAssetName("crosspoint-1.6.1-x4pro.bin");
-  p.feed(json, strlen(json));
-
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://x4pro");
-  EXPECT_EQ(p.getFirmwareSize(), 300u);
-}
-
-TEST(ReleaseJsonParser, ConfiguredFirmwareNameIsNotOverwrittenBySameSuffix) {
-  const char* json = R"({
-      "tag_name": "1.6.1",
-      "assets": [
-        {"name": "crosspoint-1.6.1-x4pro.bin", "browser_download_url": "https://correct", "size": 100},
-        {"name": "crosspoint-1.6.0-x4pro.bin", "browser_download_url": "https://stale", "size": 200}
-      ]
-    })";
-
-  ReleaseJsonParser p;
-  p.setFirmwareAssetName("crosspoint-1.6.1-x4pro.bin");
-  p.feed(json, strlen(json));
-
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getFirmwareUrl(), "https://correct");
-  EXPECT_EQ(p.getFirmwareSize(), 100u);
-}
-
-TEST(ReleaseJsonParser, ConfiguredFirmwareNameRejectsDifferentVersion) {
-  const char* json = R"({
-      "tag_name": "1.6.1",
-      "assets": [
-        {"name": "crosspoint-1.6.0-x4pro.bin", "browser_download_url": "https://stale", "size": 200}
-      ]
-    })";
-
-  ReleaseJsonParser p;
-  p.setFirmwareAssetName("crosspoint-1.6.1-x4pro.bin");
-  p.feed(json, strlen(json));
-
-  EXPECT_FALSE(p.foundFirmware());
-}
-
-TEST(ReleaseJsonParser, LargeSize) {
   // 16MB firmware (maximum flash size)
   const char* json =
       R"({"tag_name":"v1.0","assets":[{"name":"firmware.bin","browser_download_url":"https://fw","size":16777216}]})";
@@ -605,34 +832,49 @@ TEST(ReleaseJsonParser, LargeSize) {
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_EQ(p.getFirmwareSize(), 16777216u);
+  ASSERT_EQ(p.getFirmwareSize(), 16777216u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, SizeZero) {
+void testSizeZero() {
+  printf("testSizeZero...\n");
+
   const char* json =
       R"({"tag_name":"v1.0","assets":[{"name":"firmware.bin","browser_download_url":"https://fw","size":0}]})";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_EQ(p.getFirmwareSize(), 0u);
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_EQ(p.getFirmwareSize(), 0u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, MinimalValidJson) {
+void testMinimalValidJson() {
+  printf("testMinimalValidJson...\n");
+
   const char* json = R"({"tag_name":"v0","assets":[{"name":"firmware.bin","browser_download_url":"u","size":1}]})";
 
   ReleaseJsonParser p;
   p.feed(json, strlen(json));
 
-  EXPECT_TRUE(p.foundTag());
-  EXPECT_TRUE(p.foundFirmware());
-  EXPECT_STREQ(p.getTagName(), "v0");
-  EXPECT_STREQ(p.getFirmwareUrl(), "u");
-  EXPECT_EQ(p.getFirmwareSize(), 1u);
+  ASSERT_TRUE(p.foundTag());
+  ASSERT_TRUE(p.foundFirmware());
+  ASSERT_STREQ(p.getTagName(), "v0");
+  ASSERT_STREQ(p.getFirmwareUrl(), "u");
+  ASSERT_EQ(p.getFirmwareSize(), 1u);
+
+  printf("  passed\n");
+  PASS();
 }
 
-TEST(ReleaseJsonParser, ChunkedRealisticEveryBoundary) {
+void testChunkedRealisticEveryBoundary() {
+  printf("testChunkedRealisticEveryBoundary...\n");
+
   // Two-chunk split at every byte boundary on a compact JSON
   const char* json =
       R"({"tag_name":"v2.0","assets":[{"name":"firmware.bin","browser_download_url":"https://example.com/fw","size":9999}]})";
@@ -643,10 +885,58 @@ TEST(ReleaseJsonParser, ChunkedRealisticEveryBoundary) {
     if (split > 0) p.feed(json, split);
     if (split < len) p.feed(json + split, len - split);
 
-    EXPECT_TRUE(p.foundTag()) << "split=" << split;
-    EXPECT_TRUE(p.foundFirmware()) << "split=" << split;
-    EXPECT_STREQ(p.getTagName(), "v2.0") << "split=" << split;
-    EXPECT_STREQ(p.getFirmwareUrl(), "https://example.com/fw") << "split=" << split;
-    EXPECT_EQ(p.getFirmwareSize(), 9999u) << "split=" << split;
+    ASSERT_TRUE(p.foundTag());
+    ASSERT_TRUE(p.foundFirmware());
+    ASSERT_STREQ(p.getTagName(), "v2.0");
+    ASSERT_STREQ(p.getFirmwareUrl(), "https://example.com/fw");
+    ASSERT_EQ(p.getFirmwareSize(), 9999u);
   }
+
+  printf("  passed (all %zu split points)\n", len + 1);
+  PASS();
+}
+
+// ============================================================================
+
+int main() {
+  printf("=== ReleaseJsonParser Tests ===\n\n");
+
+  testRealisticPrettyPrinted();
+  testRealisticMinified();
+  testPrettyAndMinifiedAgree();
+  testFirmwareNotFirstAsset();
+  testFieldOrderUrlBeforeName();
+  testFieldOrderSizeBeforeUrl();
+  testFieldOrderNameFirst();
+  testFirmwareSha256();
+  testFirmwareGithubDigestSha256();
+  testFirmwareNonSha256DigestIgnored();
+  testCustomAssetMatcher();
+  testAssetsBeforeTagName();
+  testChunkedFeedingRealisticSmallChunks();
+  testChunkedFeedingByteByByte();
+  testChunkedFeedingVariousChunkSizes();
+  testMissingTagName();
+  testMissingFirmwareBinAsset();
+  testEmptyAssetsArray();
+  testNoAssetsKey();
+  testTruncatedBeforeTagValue();
+  testTruncatedInsideTagValue();
+  testTruncatedInsideAssetsArray();
+  testTruncatedAfterFirmwareName();
+  testTruncatedRealisticJson();
+  testNestedObjectsInAsset();
+  testNestedObjectsAtTopLevel();
+  testArraysAtTopLevel();
+  testResetAndReuse();
+  testResetClearsState();
+  testPartialAssetNameMatch();
+  testFirmwareBinExactMatch();
+  testLargeSize();
+  testSizeZero();
+  testMinimalValidJson();
+  testChunkedRealisticEveryBoundary();
+
+  printf("\n=== Results: %d passed, %d failed ===\n", testsPassed, testsFailed);
+  return testsFailed > 0 ? 1 : 0;
 }
