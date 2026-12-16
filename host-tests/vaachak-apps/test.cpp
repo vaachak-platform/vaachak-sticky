@@ -8,13 +8,13 @@
 #include "UnitsCore.h"
 
 static int checks = 0, failed = 0;
-#define CHECK(c)                                                  \
-  do {                                                            \
-    checks++;                                                     \
-    if (!(c)) {                                                   \
-      failed++;                                                   \
-      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);    \
-    }                                                             \
+#define CHECK(c)                                               \
+  do {                                                         \
+    checks++;                                                  \
+    if (!(c)) {                                                \
+      failed++;                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+    }                                                          \
   } while (0)
 
 static bool near(double a, double b) { return std::fabs(a - b) < 1e-6 * std::max(1.0, std::fabs(b)); }
@@ -22,8 +22,8 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-6 * std::max
 int main() {
   using namespace units;
   const Category& len = kCategories[0];
-  CHECK(near(convert(len, 0, 5, 1.0), 3.280839895));   // m -> ft
-  CHECK(near(convert(len, 7, 1, 1.0), 1.609344));      // mi -> km
+  CHECK(near(convert(len, 0, 5, 1.0), 3.280839895));  // m -> ft
+  CHECK(near(convert(len, 7, 1, 1.0), 1.609344));     // mi -> km
   const Category& temp = kCategories[2];
   CHECK(near(convert(temp, 0, 1, 100.0), 212.0));
   CHECK(near(convert(temp, 1, 0, 32.0), 0.0));
