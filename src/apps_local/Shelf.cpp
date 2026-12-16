@@ -25,6 +25,7 @@
 #include "hellosticky/voice_studio.h"
 #include "pet/PetActivity.h"
 #include "picross/PicrossActivity.h"
+#include "today/TodayActivity.h"
 #include "tools/ToolsActivity.h"
 #include "toyboxgames/hanoi/HanoiActivity.h"
 #include "ui/ExtraIcons.h"
@@ -54,6 +55,8 @@ constexpr shelf::Item kGames[] = {
 };
 
 constexpr shelf::Item kApps[] = {
+    {"TODAY", &navicons::Calendar32, &TodayActivity::create, "Today",
+     "The day's mantra, its Panchang entry and the next calendar events, from the Vaachak files on the SD card."},
     {"FLASHCARDS", &navicons::Cards32, &FlashcardsActivity::create},
     {"GRADE 6 TUTOR", &navicons::BookOpen32, &hellosticky::Grade6TutorActivity::create},
     {"VOICE STUDIO", &extra_mic_32, &hellosticky::createVoiceStudio},
