@@ -40,6 +40,7 @@
 #include "components/themes/lyra/LyraCarouselTheme.h"
 #include "components/themes/minimal/MinimalTheme.h"
 #include "fontIds.h"
+#include "vaachak/VaachakCategoryActivity.h"
 
 namespace {
 constexpr uint32_t CAROUSEL_CACHE_MAGIC = 0x43434152;  // "CCAR"
@@ -62,6 +63,11 @@ enum class HomeMenuAction {
   Bookmarks,
   FileTransfer,
   Settings,
+  // Vaachak categories
+  GetBooks,
+  Productivity,
+  Tools,
+  Games,
 };
 
 struct HomeMenuEntry {
@@ -232,22 +238,17 @@ const char* savedItemsLabel(bool hasBookmarks, bool hasClippings) {
   return tr(STR_BOOKMARKS);
 }
 
-void appendHomeMenuItems(HomeMenuEntries& items, bool hasPlugins, bool hasReadingStats, bool hasBookmarks,
-                         bool hasClippings) {
-  items.push({tr(STR_BROWSE_FILES), Folder, HomeMenuAction::BrowseFiles});
+// Vaachak home: six categories. Bookmarks and reading stats live under
+// Library; files, transfer and catalogs under Get books.
+void appendHomeMenuItems(HomeMenuEntries& items, bool hasPlugins, bool, bool, bool) {
   items.push({tr(STR_LIBRARY), Library, HomeMenuAction::Library});
-
+  items.push({tr(STR_VK_GET_BOOKS), Opds, HomeMenuAction::GetBooks});
+  items.push({tr(STR_VK_PRODUCTIVITY), UIIcon::Productivity, HomeMenuAction::Productivity});
+  items.push({tr(STR_VK_TOOLS), UIIcon::Tools, HomeMenuAction::Tools});
+  items.push({tr(STR_VK_GAMES), UIIcon::Games, HomeMenuAction::Games});
   if (hasPlugins) {
     items.push({tr(STR_PLUGINS), UIIcon::Plugins, HomeMenuAction::Plugins});
   }
-  if (hasReadingStats) {
-    items.push({tr(STR_READING_STATS), Chart, HomeMenuAction::ReadingStats});
-  }
-  if (hasBookmarks || hasClippings) {
-    items.push({savedItemsLabel(hasBookmarks, hasClippings), BookmarkIcon, HomeMenuAction::Bookmarks});
-  }
-
-  items.push({tr(STR_FILE_TRANSFER), Transfer, HomeMenuAction::FileTransfer});
   items.push({tr(STR_SETTINGS_TITLE), Settings, HomeMenuAction::Settings});
 }
 
@@ -257,25 +258,16 @@ HomeMenuEntries buildHomeMenuItems(bool hasPlugins, bool hasReadingStats, bool h
   return items;
 }
 
-HomeMenuEntries buildMinimalMenuItems(bool hasPlugins, bool hasReadingStats, bool hasBookmarks, bool hasClippings) {
+HomeMenuEntries buildMinimalMenuItems(bool hasPlugins, bool, bool, bool) {
   HomeMenuEntries items;
-  if (SETTINGS.isLibraryFileBrowserSwapped()) {
-    items.push({tr(STR_BROWSE_FILES), Folder, HomeMenuAction::BrowseFiles});
-  } else {
-    items.push({tr(STR_LIBRARY), Library, HomeMenuAction::Library});
-  }
-
+  items.push({tr(STR_LIBRARY), Library, HomeMenuAction::Library});
+  items.push({tr(STR_VK_GET_BOOKS), Opds, HomeMenuAction::GetBooks});
+  items.push({tr(STR_VK_PRODUCTIVITY), UIIcon::Productivity, HomeMenuAction::Productivity});
+  items.push({tr(STR_VK_TOOLS), UIIcon::Tools, HomeMenuAction::Tools});
+  items.push({tr(STR_VK_GAMES), UIIcon::Games, HomeMenuAction::Games});
   if (hasPlugins) {
     items.push({tr(STR_PLUGINS), UIIcon::Plugins, HomeMenuAction::Plugins});
   }
-  if (hasBookmarks || hasClippings) {
-    items.push({savedItemsLabel(hasBookmarks, hasClippings), BookmarkIcon, HomeMenuAction::Bookmarks});
-  }
-  if (hasReadingStats) {
-    items.push({tr(STR_READING_STATS), Chart, HomeMenuAction::ReadingStats});
-  }
-
-  items.push({tr(STR_FILE_TRANSFER), Transfer, HomeMenuAction::FileTransfer});
   return items;
 }
 
@@ -292,13 +284,12 @@ HomeMenuEntries buildSelectableHomeMenuItems(bool hasPlugins, bool hasReadingSta
 HomeMenuAction homeActionForInitialMenuItem(HomeMenuItem item) {
   switch (item) {
     case HomeMenuItem::FILE_BROWSER:
-      return HomeMenuAction::BrowseFiles;
     case HomeMenuItem::LIBRARY:
       return HomeMenuAction::Library;
     case HomeMenuItem::PLUGINS:
       return HomeMenuAction::Plugins;
     case HomeMenuItem::FILE_TRANSFER:
-      return HomeMenuAction::FileTransfer;
+      return HomeMenuAction::GetBooks;
     case HomeMenuItem::SETTINGS_MENU:
       return HomeMenuAction::Settings;
     case HomeMenuItem::NONE:
@@ -508,19 +499,13 @@ static_assert(HomeActivity::kMaxCachedBooks >= LyraCarouselMetrics::values.homeR
 int HomeActivity::getMenuItemCount() const {
   if (coverGridUi) return static_cast<int>(recentBooks.size()) + (4 + hasPlugins);
   const auto& metrics = UITheme::getInstance().getMetrics();
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = 6;  // Library, Get books, Productivity, Tools, Games, Settings
   if (!metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
     count += getVisibleRecentBookCount();
   } else if (metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
     count++;  // Continue Reading menu item
   }
   if (hasPlugins) count++;
-  if (hasReadingStats) {
-    count++;
-  }
-  if (hasBookmarks || hasClippings) {
-    count++;
-  }
   return count;
 }
 
@@ -1456,7 +1441,7 @@ void HomeActivity::loop() {
             onFileBrowserOpen();
             break;
           case HomeMenuAction::Library:
-            onLibraryOpen();
+            onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::Library));
             break;
           case HomeMenuAction::Plugins:
             onPluginsOpen();
@@ -1469,6 +1454,12 @@ void HomeActivity::loop() {
             break;
           case HomeMenuAction::FileTransfer:
             onFileTransferOpen();
+            break;
+          case HomeMenuAction::GetBooks:
+          case HomeMenuAction::Productivity:
+          case HomeMenuAction::Tools:
+          case HomeMenuAction::Games:
+            onVaachakCategoryOpen(static_cast<int>(menuItems[minimalMenuIndex].action));
             break;
           case HomeMenuAction::ContinueReading:
           case HomeMenuAction::Settings:
@@ -1700,7 +1691,11 @@ void HomeActivity::loop() {
         onContinueReading();
         break;
       case HomeMenuAction::Library:
-        onLibraryOpen();
+      case HomeMenuAction::GetBooks:
+      case HomeMenuAction::Productivity:
+      case HomeMenuAction::Tools:
+      case HomeMenuAction::Games:
+        onVaachakCategoryOpen(static_cast<int>(action));
         break;
       case HomeMenuAction::Plugins:
         onPluginsOpen();
@@ -2361,6 +2356,58 @@ void HomeActivity::onReadingStatsOpen() {
       requestUpdate();
     });
   }
+}
+
+void HomeActivity::onVaachakCategoryOpen(const int homeAction) {
+  VaachakCategory category = VaachakCategory::Library;
+  switch (static_cast<HomeMenuAction>(homeAction)) {
+    case HomeMenuAction::GetBooks:
+      category = VaachakCategory::GetBooks;
+      break;
+    case HomeMenuAction::Productivity:
+      category = VaachakCategory::Productivity;
+      break;
+    case HomeMenuAction::Tools:
+      category = VaachakCategory::Tools;
+      break;
+    case HomeMenuAction::Games:
+      category = VaachakCategory::Games;
+      break;
+    default:
+      break;
+  }
+  VaachakCategoryActivity::Flags flags;
+  flags.hasCurrentBook = !recentBooks.empty();
+  flags.hasSavedItems = hasBookmarks || hasClippings;
+  flags.hasReadingStats = hasReadingStats;
+  auto screen = makeUniqueNoThrow<VaachakCategoryActivity>(renderer, mappedInput, category, flags);
+  if (!screen) {
+    LOG_ERR("HOME", "OOM: Vaachak category");
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(screen), [this](const ActivityResult& result) {
+    mappedInput.suppressNextConfirmRelease();
+    const auto* menu = std::get_if<MenuResult>(&result.data);
+    if (!menu) {
+      requestUpdate();
+      return;
+    }
+    switch (static_cast<VaachakAction>(menu->action)) {
+      case VaachakAction::ContinueReading:
+        onContinueReading();
+        return;
+      case VaachakAction::SavedItems:
+        onSavedItemsOpen();
+        return;
+      case VaachakAction::ReadingStats:
+        onReadingStatsOpen();
+        return;
+      default:
+        requestUpdate();
+        return;
+    }
+  });
 }
 
 void HomeActivity::onSavedItemsOpen() {

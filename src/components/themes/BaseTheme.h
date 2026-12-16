@@ -178,7 +178,11 @@ enum UIIcon {
   Hotspot,
   Chart,
   BookCheck,
-  Plugins
+  Plugins,
+  // Vaachak home categories
+  Productivity,
+  Tools,
+  Games
 };
 
 // Default theme implementation (Classic Theme)

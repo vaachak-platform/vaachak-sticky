@@ -20,6 +20,7 @@
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
 #include "components/icons/readingStatsIcons.h"
+#include "components/icons/vaachakIcons.h"
 #include "fontIds.h"
 
 // Internal constants
@@ -53,6 +54,9 @@ int mainMenuIconYOffset(const UIIcon icon) {
       return -4;
     case UIIcon::Opds:
     case UIIcon::Plugins:
+    case UIIcon::Productivity:
+    case UIIcon::Tools:
+    case UIIcon::Games:
       return -4;
     default:
       return 0;
@@ -80,6 +84,12 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
         return &icon_lyra_library_24;
       case UIIcon::Plugins:
         return &icon_puzzle_24;
+      case UIIcon::Productivity:
+        return &icon_calendar_days_24;
+      case UIIcon::Tools:
+        return &icon_wrench_24;
+      case UIIcon::Games:
+        return &icon_gamepad_24;
       default:
         return nullptr;
     }
@@ -103,6 +113,12 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
         return &icon_lyra_library_32;
       case UIIcon::Plugins:
         return &icon_puzzle_32;
+      case UIIcon::Productivity:
+        return &icon_calendar_days_32;
+      case UIIcon::Tools:
+        return &icon_wrench_32;
+      case UIIcon::Games:
+        return &icon_gamepad_32;
       case UIIcon::Wifi:
         return &icon_wifi_32;
       case UIIcon::Hotspot:

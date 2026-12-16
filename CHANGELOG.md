@@ -1,3 +1,23 @@
+## [Vaachak Sticky] - Unreleased
+
+Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reader fork) instead of HelloStickyOS.
+
+### Added
+
+- Vaachak home with six categories: Library, Get books, Productivity, Tools, Games and Settings.
+- Today: the date, the daily mantra, the day's Panchang entry and upcoming calendar events, read from the same `/VAACHAK/APPS` files as Vaachak OS on the X4.
+- Unit Converter with custom rows from `/VAACHAK/APPS/UNITS/UNITS.TXT`, and the Daily Gita Quote from `/VAACHAK/APPS/BGQUOTE/QUOTES.TXT`.
+- Games: Sudoku (saved between sessions), Minesweeper and Memory Cards.
+- Project Gutenberg and Standard Ebooks are added as online catalogs on first boot.
+
+### Changed
+
+- Device name, boot and sleep screens say Vaachak. Firmware updates come from vaachak-platform/vaachak-sticky releases.
+
+### Removed
+
+- HelloStickyOS kids' features (tutor, study, voice studio, parent lock, pet, quests).
+
 ## [v2.0.0] - 2026-11-24
 
 ### Added

@@ -1,3 +1,11 @@
+# Vaachak for the reTerminal Sticky
+
+Vaachak's reader for the Seeed reTerminal Sticky. It is built on [CrossInk](https://github.com/uxjulia/CrossInk) (MIT), a fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader), and adds the Vaachak home (Library, Get books, Productivity, Tools, Games, Settings), Today (mantra, Panchang, calendar), the Unit Converter, the Daily Gita Quote and three games. Build with `pio run -e sticky`.
+
+The CrossInk README follows.
+
+---
+
 > **This is a personal fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)** with a focus on improved fonts and minimal reading stats.
 
 ### Supported Devices
