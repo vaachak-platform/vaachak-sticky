@@ -28,6 +28,7 @@ jobs:
         run: |
           bash host-tests/docsclaims/run.sh
           python -B host-tests/wallpack/test_wallpack.py
+          sh host-tests/today/run.sh
 
       - name: Install PlatformIO and build dependencies
         run: |

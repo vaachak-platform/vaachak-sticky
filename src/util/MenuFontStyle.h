@@ -63,6 +63,8 @@ inline constexpr const char* kItemKeys[] = {
     "EDC TOOLS",     "STICKY LAB",   "STICKY TIEMPO", "BUS ETA",    "MICRONOTES", "STREAM DECK",
     "GRADE 6 TUTOR", "VOICE STUDIO",
     "24 MATH", "COORD BATTLESHIP", "SPELLING DUEL", "SPY CIPHER",
+    // Vaachak: appended so saved item indices hold.
+    "TODAY",
 };
 inline constexpr int kItemCount = sizeof(kItemKeys) / sizeof(kItemKeys[0]);
 inline constexpr uint8_t kNoItem = kItemCount;
