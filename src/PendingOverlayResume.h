@@ -4,7 +4,8 @@
 #include <string>
 #include <utility>
 
-enum class PendingOverlayOrigin : uint8_t { None = 0, Reader, Home, FileBrowser, Library };
+// VaachakLibrary opens the Vaachak Library's Books tab with bookPath selected.
+enum class PendingOverlayOrigin : uint8_t { None = 0, Reader, Home, FileBrowser, Library, VaachakLibrary };
 enum class PendingOverlayType : uint8_t { None = 0, ReaderDrawer, FrontlightDrawer };
 
 struct PendingOverlayResume {
@@ -26,12 +27,13 @@ struct PendingOverlayResume {
   bool preserveReaderOrientation = false;
 
   bool valid() const {
-    if (origin == PendingOverlayOrigin::Library) return true;
+    if (origin == PendingOverlayOrigin::Library || origin == PendingOverlayOrigin::VaachakLibrary) return true;
     if (origin == PendingOverlayOrigin::FileBrowser) return !fileBrowserPath.empty();
     return origin != PendingOverlayOrigin::None && overlay != PendingOverlayType::None;
   }
   bool returnsToBookList() const {
-    return valid() && (origin == PendingOverlayOrigin::FileBrowser || origin == PendingOverlayOrigin::Library);
+    return valid() && (origin == PendingOverlayOrigin::FileBrowser || origin == PendingOverlayOrigin::Library ||
+                       origin == PendingOverlayOrigin::VaachakLibrary);
   }
   void clear() { *this = PendingOverlayResume{}; }
 };

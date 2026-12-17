@@ -1858,7 +1858,11 @@ void setup() {
     }
   } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_HOME &&
              APP_STATE.pendingOverlayResume.returnsToBookList()) {
-    if (APP_STATE.pendingOverlayResume.origin == PendingOverlayOrigin::Library) {
+    if (APP_STATE.pendingOverlayResume.origin == PendingOverlayOrigin::VaachakLibrary) {
+      PendingOverlayResume resume;
+      APP_STATE.consumePendingOverlayResume(resume);
+      activityManager.goToVaachakLibrary(resume.bookPath);
+    } else if (APP_STATE.pendingOverlayResume.origin == PendingOverlayOrigin::Library) {
       activityManager.goToLibrary();
     } else {
       activityManager.goToFileBrowser(APP_STATE.pendingOverlayResume.fileBrowserPath);

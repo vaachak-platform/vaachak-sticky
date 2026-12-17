@@ -314,3 +314,31 @@ TEST(OpdsParserTest, RejectsWritesWhenParserCannotBeAllocated) {
   }
   XmlTestHeap::limit = SIZE_MAX;
 }
+
+// Shape of Standard Ebooks' free Atom "new releases" feed: books carry
+// rel="enclosure" links, several per entry, not OPDS acquisition links.
+TEST(OpdsParserTest, AtomEnclosuresAreBooksPreferringCompatibleEpub) {
+  constexpr char feed[] = R"(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Standard Ebooks - New Releases</title>
+  <entry>
+    <id>https://standardebooks.org/ebooks/jane-austen/emma</id>
+    <title>Emma</title>
+    <author><name>Jane Austen</name></author>
+    <link href="https://standardebooks.org/ebooks/jane-austen/emma" rel="alternate" type="application/xhtml+xml"/>
+    <link href="https://standardebooks.org/ebooks/jane-austen/emma/downloads/jane-austen_emma.kepub.epub" rel="enclosure" title="Kobo Kepub epub" type="application/kepub+zip"/>
+    <link href="https://standardebooks.org/ebooks/jane-austen/emma/downloads/jane-austen_emma_advanced.epub" rel="enclosure" title="Advanced epub" type="application/epub+zip"/>
+    <link href="https://standardebooks.org/ebooks/jane-austen/emma/downloads/jane-austen_emma.epub" rel="enclosure" title="Recommended compatible epub" type="application/epub+zip"/>
+  </entry>
+</feed>)";
+  OpdsEntry entries[MAX_OPDS_FEED_ENTRIES];
+  OpdsParser parser(entries);
+  ASSERT_TRUE(parser.parse(feed, sizeof(feed) - 1));
+  ASSERT_EQ(parser.getEntryCount(), 1u);
+  const OpdsEntry* e = parser.getEntry(0);
+  ASSERT_NE(e, nullptr);
+  EXPECT_EQ(e->type, OpdsEntryType::BOOK);
+  EXPECT_EQ(e->title, "Emma");
+  EXPECT_EQ(e->author, "Jane Austen");
+  EXPECT_EQ(e->href, "https://standardebooks.org/ebooks/jane-austen/emma/downloads/jane-austen_emma.epub");
+}

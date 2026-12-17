@@ -63,6 +63,7 @@
 #include "util/PluginEvents.h"
 #include "util/SwipeAdjustment.h"
 #include "util/TwoFingerSwipe.h"
+#include "vaachak/library/LibraryActivity.h"
 
 namespace {
 constexpr uint32_t FILE_TRANSFER_MODE_MASK = 0xFF;
@@ -1086,6 +1087,16 @@ void ActivityManager::goToLibrary() {
   auto library = makeUniqueNoThrow<LibraryActivity>(renderer, mappedInput);
   if (!library) {
     LOG_ERR("ACT", "Cannot allocate Library activity");
+    return;
+  }
+  replaceActivity(std::move(library));
+}
+
+void ActivityManager::goToVaachakLibrary(const std::string& highlightPath) {
+  auto library = makeUniqueNoThrow<vaachak::LibraryActivity>(renderer, mappedInput,
+                                                             vaachak::LibraryActivity::Tab::Books, highlightPath);
+  if (!library) {
+    LOG_ERR("ACT", "Cannot allocate Vaachak Library activity");
     return;
   }
   replaceActivity(std::move(library));

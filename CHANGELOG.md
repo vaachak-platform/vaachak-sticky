@@ -13,15 +13,19 @@ Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reade
 - Library with Recent, Books, Files and Saved tabs.
 - Productivity: a Calendar month view with SD events, a Panchang screen and a Daily Mantra screen.
 - Reader: Reading Theme presets (Compact, Default, Relaxed, Spacious) in the reader's Layout tab.
+- Get books marks books already on the SD card as "On device". Tapping one opens it in the Library instead of downloading a second copy, and a finished download goes straight to the Library with the new book selected.
+- Sleep screen, as on Vaachak OS: a random image from `/VAACHAK/SLEEP` (800x480 BMP) when the Dark or Light sleep screen is set, with a "Press the power button to wake" line on the plain screen.
 
 ### Changed
 
 - Device name, boot and sleep screens say Vaachak. Firmware updates come from vaachak-platform/vaachak-sticky releases.
 - Category and app screens use the Vaachak OS header, list rows and note boxes.
 - "Focus Reading" is now called "Bionic Reading", as on Vaachak OS.
+- The Library's Books tab lists the newest added or downloaded books first.
 
 ### Fixed
 
+- Standard Ebooks showed "No entries found": its feed's EPUB links are now recognized, preferring the compatible EPUB.
 - Panchang entries and Gita quotes showed as missing on the Sticky: the files are now read in small chunks instead of one large block.
 
 ### Removed
