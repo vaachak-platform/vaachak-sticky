@@ -9,7 +9,7 @@ Refer to https://freeink.org/llms.txt for guidance.
 ## Simulator
 
 - Simulator patches belong in the adjacent `crossink-simulator` repo.
-- The valid local simulator env in this repo is `simulator`, and `pio run -e simulator` currently builds cleanly.
+- The local simulator env in this repo is `sticky-simulator`. In this cloud setup build it with `PLATFORMIO_BUILD_FLAGS="-Wno-narrowing -D__LINUX__" pio run -e sticky-simulator`.
 - The simulator `PNGdec` stub in `crossink-simulator/src/PNGdec.h` needs to mirror the real API shape used by app code, including `hasAlpha()` and `getTransparentColor()`, even though decode still fails intentionally.
 - Known simulator limits:
   - No image rendering: `platformio.ini` ignores `hal`, `PNGdec`, and `JPEGDEC`, so image decoders are intentionally absent.
