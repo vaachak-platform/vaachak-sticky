@@ -1,3 +1,4 @@
+#include <OpdsMetaRefresh.h>
 #include <OpdsSearchTemplate.h>
 #include <gtest/gtest.h>
 
@@ -31,4 +32,18 @@ TEST(OpdsUrlTest, ExpandsBothSearchDialectsWithEscapedQuery) {
   const auto query = opdsPercentEncode("a & café");
   EXPECT_EQ(expandOpdsSearchTemplate("search{?query,title,author}", query), "search?query=a%20%26%20caf%C3%A9");
   EXPECT_EQ(expandOpdsSearchTemplate("?q={searchTerms}&page={startPage?}", query), "?q=a%20%26%20caf%C3%A9&page=");
+}
+
+TEST(OpdsUrlTest, FindsStandardEbooksThankYouPageRefresh) {
+  const char* page = R"(<!DOCTYPE html><html><head><meta charset="utf-8"/>
+<META http-equiv="Refresh" content="0; url=/ebooks/carolyn-wells/the-gold-bag/downloads/carolyn-wells_the-gold-bag.epub?download-token=ab12&amp;x=1" />
+</head><body>Your Download Has Started!</body></html>)";
+  EXPECT_EQ(OpdsMetaRefresh::findUrl(page),
+            "/ebooks/carolyn-wells/the-gold-bag/downloads/carolyn-wells_the-gold-bag.epub?download-token=ab12&x=1");
+  EXPECT_EQ(UrlUtils::resolveReference("https://standardebooks.org/ebooks/a/b/downloads/a_b.epub?source=feed",
+                                       OpdsMetaRefresh::findUrl(page)),
+            "https://standardebooks.org/ebooks/carolyn-wells/the-gold-bag/downloads/"
+            "carolyn-wells_the-gold-bag.epub?download-token=ab12&x=1");
+  EXPECT_EQ(OpdsMetaRefresh::findUrl("<html><meta charset='utf-8'><p>No refresh</p></html>"), "");
+  EXPECT_EQ(OpdsMetaRefresh::findUrl("<meta http-equiv='refresh' content='5'>"), "");
 }
