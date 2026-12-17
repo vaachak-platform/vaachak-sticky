@@ -407,6 +407,9 @@ bool resolvePreferredSleepDirectory(std::string& sleepDir) {
     LOG_INF("SLP", "Preferred sleep folder missing, falling back: %s", APP_STATE.preferredSleepFolderPath.c_str());
   }
 
+  // Vaachak's sleep-image folder, shared with Vaachak OS on the X4.
+  if (folderExists(VAACHAK_SLEEP_DIR)) return true;
+
   char defaultSleepDir[16];
   if (FsHelpers::resolveRootDirectoryIgnoreCase("/.sleep", defaultSleepDir, sizeof(defaultSleepDir)) &&
       folderExists(defaultSleepDir)) {
@@ -626,6 +629,13 @@ void SleepActivity::onEnter() {
     case (CrossPointSettings::SLEEP_SCREEN_MODE::DASHBOARD_SLEEP):
       return renderDashboardSleepScreen();
     default:
+      // As on Vaachak OS: images in /VAACHAK/SLEEP replace the plain Dark and
+      // Light screens, which stay the fallback when the folder has none.
+      if ((sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::DARK ||
+           sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT) &&
+          Storage.exists(VAACHAK_SLEEP_DIR)) {
+        return renderCustomSleepScreen();
+      }
       return renderDefaultSleepScreen();
   }
 }
@@ -804,6 +814,7 @@ void SleepActivity::renderDefaultSleepScreen() const {
   renderer.drawImage(Logo120, (pageWidth - 120) / 2, (pageHeight - 120) / 2, 120, 120);
   renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 70, tr(STR_CROSSINK), true, EpdFontFamily::BOLD);
   renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 95, tr(STR_SLEEPING));
+  renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 120, tr(STR_VK_SLEEP_HINT));
 
   // Make sleep screen dark unless light is selected in settings
   const bool lightSleepScreen = SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT;
@@ -815,7 +826,7 @@ void SleepActivity::renderDefaultSleepScreen() const {
   const std::string buildInfo = std::string(CROSSINK_BUILD_ENV) + " " + AppVersion::version();
   const std::string visibleBuildInfo =
       renderer.truncatedText(SMALL_FONT_ID, buildInfo.c_str(), pageWidth - sleepBuildInfoSideMargin * 2);
-  renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 118, visibleBuildInfo.c_str(), lightSleepScreen);
+  renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 145, visibleBuildInfo.c_str(), lightSleepScreen);
 #endif
 
   renderer.displayBuffer(HalDisplay::HALF_REFRESH, TURN_OFF_SCREEN_AFTER_SLEEP_REFRESH);

@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <string>
 
+// Sleep images for Vaachak, the same folder Vaachak OS uses on the X4.
+inline constexpr char VAACHAK_SLEEP_DIR[] = "/VAACHAK/SLEEP";
+
 namespace ImageFolderIndex {
 
 struct Selection {

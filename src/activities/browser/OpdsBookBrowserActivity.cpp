@@ -22,9 +22,11 @@
 #include <utility>
 
 #include "CrossPointSettings.h"
+#include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
+#include "activities/ActivityManager.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
@@ -458,6 +460,7 @@ void OpdsBookBrowserActivity::provideRow(void* user, const uint16_t index, fui::
   const auto& entry = self.entries[index];
   item.label = entry.title.c_str();
   if (entry.type == OpdsEntryType::BOOK && !entry.author.empty()) item.subtitle = entry.author.c_str();
+  if (entry.type == OpdsEntryType::BOOK && self.onDevice[index]) item.value = tr(STR_VK_ON_DEVICE);
   if (entry.type == OpdsEntryType::NAVIGATION) {
     item.value = ">";
     if (entry.count >= 0) {
@@ -794,6 +797,7 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
     if (!hasNextPageRow) LOG_DBG("OPDS", "No room for next-page entry");
   }
 
+  markBooksOnDevice();
   selectorIndex = 0;
   topIndex = 0;
   state = entryCount == 0 ? BrowserState::ERROR : BrowserState::BROWSING;
@@ -943,18 +947,13 @@ void OpdsBookBrowserActivity::requestDownload(const OpdsEntry& selectedBook) {
   }
   const auto& book = *resolved;
   std::string path;
-  if (!OpdsDownloadFolder::normalize(OpdsDownloadFolder::effective(server.downloadFolder, SETTINGS.opdsDownloadFolder),
-                                     path)) {
-    LOG_ERR("OPDS", "Invalid download folder");
+  if (!bookPath(book, path)) {
     RenderLock lock;
     state = BrowserState::ERROR;
     errorMessage = tr(STR_OPDS_INVALID_FOLDER);
     requestUpdate();
     return;
   }
-  if (path != "/") path += '/';
-  path += StringUtils::sanitizeFilename(buildBookFilenameBase(book, server.filenameFormat));
-  path += ".epub";
   const std::string feedUrl = UrlUtils::buildUrl(server.url, currentPath);
   DownloadRequest request{UrlUtils::resolveReference(feedUrl, book.href), book.title, std::move(path)};
   if (server.useServerFilename) {
@@ -972,9 +971,47 @@ void OpdsBookBrowserActivity::requestDownload(const OpdsEntry& selectedBook) {
     downloadBook(std::move(request));
     return;
   }
-  // Copy the destination before moving the request (argument evaluation order).
-  const std::string destination = request.filename;
-  confirmDownload(std::move(request), destination);
+  // The book is already on the card: open it from the Library instead of
+  // downloading a second copy.
+  LOG_INF("OPDS", "Already on device: %s", request.filename.c_str());
+  openInLibrary(request.filename);
+}
+
+bool OpdsBookBrowserActivity::bookPath(const OpdsEntry& book, std::string& path) const {
+  path.clear();
+  if (!OpdsDownloadFolder::normalize(OpdsDownloadFolder::effective(server.downloadFolder, SETTINGS.opdsDownloadFolder),
+                                     path)) {
+    LOG_ERR("OPDS", "Invalid download folder");
+    return false;
+  }
+  if (path != "/") path += '/';
+  path += StringUtils::sanitizeFilename(buildBookFilenameBase(book, server.filenameFormat));
+  path += ".epub";
+  return true;
+}
+
+void OpdsBookBrowserActivity::markBooksOnDevice() {
+  onDevice.fill(false);
+  // Server-chosen filenames are only known after the download starts.
+  if (server.useServerFilename || !entries) return;
+  std::string path;
+  for (size_t i = 0; i < entryCount; ++i) {
+    if (entries[i].type != OpdsEntryType::BOOK || entries[i].title.empty()) continue;
+    onDevice[i] = bookPath(entries[i], path) && Storage.exists(path.c_str());
+  }
+}
+
+void OpdsBookBrowserActivity::openInLibrary(const std::string& path) {
+#ifdef SIMULATOR
+  activityManager.goToVaachakLibrary(path);
+#else
+  PendingOverlayResume resume;
+  resume.origin = PendingOverlayOrigin::VaachakLibrary;
+  resume.bookPath = path;
+  // onExit's silent reboot lands on the Library through this resume record.
+  APP_STATE.setPendingOverlayResume(std::move(resume));
+  onGoHome();
+#endif
 }
 
 void OpdsBookBrowserActivity::confirmDownload(DownloadRequest request, const std::string& destination) {
@@ -1152,7 +1189,7 @@ void OpdsBookBrowserActivity::finishDownload(DownloadRequest request, const Http
       requestUpdate();
       return;
     }
-    restoreCatalogAfterDownload();
+    openInLibrary(resolvedPath);
   } else if (result == HttpDownloader::FILE_EXISTS) {
     restoreCatalogAfterDownload();
     if (state == BrowserState::BROWSING) confirmDownload(std::move(request), resolvedPath);
