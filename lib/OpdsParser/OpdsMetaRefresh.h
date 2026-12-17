@@ -4,6 +4,7 @@
 // download has started" page whose <meta http-equiv="refresh"> carries a
 // one-time download token; a browser follows it, and so does Get Books.
 
+#include <algorithm>
 #include <cctype>
 #include <string>
 #include <string_view>
@@ -13,7 +14,8 @@ namespace OpdsMetaRefresh {
 // The URL in the first meta-refresh tag of html, with &amp; decoded, or "".
 inline std::string findUrl(const std::string_view html) {
   std::string lower(html);
-  for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
   size_t from = 0;
   while (true) {
     const size_t start = lower.find("<meta", from);
@@ -21,7 +23,7 @@ inline std::string findUrl(const std::string_view html) {
     const size_t end = lower.find('>', start);
     if (end == std::string::npos) return {};
     from = end;
-    const std::string_view tag(lower.data() + start, end - start);
+    const std::string_view tag = std::string_view(lower).substr(start, end - start);
     if (tag.find("http-equiv") == std::string_view::npos || tag.find("refresh") == std::string_view::npos) continue;
     const size_t u = tag.find("url=");
     if (u == std::string_view::npos) continue;
