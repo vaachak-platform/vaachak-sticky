@@ -696,6 +696,27 @@ bool SleepActivity::renderCustomSleepBmp(const std::string& path) const {
     return false;
   }
   LOG_INF("SLP", "Loading custom sleep image: %s", path.c_str());
+  // Vaachak OS sleep images are 800x480 and drawn in the panel's native
+  // landscape orientation, so they fill the screen held upright. Match the
+  // drawing orientation to the image's shape instead of shrinking it to fit.
+  struct OrientationRestore {
+    GfxRenderer& renderer;
+    GfxRenderer::Orientation saved;
+    ~OrientationRestore() { renderer.setOrientation(saved); }
+  } restoreOrientation{renderer, renderer.getOrientation()};
+  {
+    Bitmap probe(file);
+    if (probe.parseHeaders() == BmpReaderError::Ok) {
+      const bool imageLandscape = probe.getWidth() > probe.getHeight();
+      const bool screenLandscape = renderer.getScreenWidth() > renderer.getScreenHeight();
+      if (imageLandscape && !screenLandscape) {
+        renderer.setOrientation(GfxRenderer::Orientation::LandscapeCounterClockwise);
+      } else if (!imageLandscape && screenLandscape) {
+        renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+      }
+    }
+    file.seek(0);
+  }
   const auto toneProfile =
       imageToneProfile(renderer.supportsAbsoluteGrayscale() &&
                        SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER);

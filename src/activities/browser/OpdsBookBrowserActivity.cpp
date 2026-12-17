@@ -11,6 +11,7 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <OpdsFeedParser.h>
+#include <OpdsMetaRefresh.h>
 #include <OpdsSearchTemplate.h>
 #include <OpenSearchDescParser.h>
 #include <WiFi.h>
@@ -1116,30 +1117,62 @@ void OpdsBookBrowserActivity::downloadBook(DownloadRequest request, const std::s
   downloadOptions.overwriteApprovedPath = approvedPath;
   downloadOptions.resolvedPath = &resolvedPath;
   downloadOptions.checkFreeSpace = true;
-  downloadOptions.validate = [](const std::string& path) {
-    ZipFile zip(path);
-    size_t size = 0;
-    return zip.getInflatedFileSize("META-INF/container.xml", &size) && size > 0;
+  // A file that is not an EPUB may be a thank-you page that moves on to the
+  // book (Standard Ebooks); its meta-refresh URL is kept for one more try.
+  std::string refreshUrl;
+  downloadOptions.validationContext = &refreshUrl;
+  downloadOptions.validateWithContext = [](const std::string& path, void* context) {
+    {
+      ZipFile zip(path);
+      size_t size = 0;
+      if (zip.getInflatedFileSize("META-INF/container.xml", &size) && size > 0) return true;
+    }
+    auto& refresh = *static_cast<std::string*>(context);
+    refresh.clear();
+    FsFile page;
+    if (!Storage.openFileForRead("OPDS", path, page)) return false;
+    // Heap, not stack: the thank-you page head needs a few KB.
+    constexpr size_t kSniffBytes = 8192;
+    auto buf = makeUniqueNoThrow<char[]>(kSniffBytes);
+    if (buf) {
+      const int read = page.read(buf.get(), kSniffBytes);
+      if (read > 0) refresh = OpdsMetaRefresh::findUrl(std::string_view(buf.get(), static_cast<size_t>(read)));
+    } else {
+      LOG_ERR("OPDS", "Cannot allocate download page buffer");
+    }
+    page.close();
+    return false;
   };
   int lastRenderedPercent = -1;
   unsigned long lastProgressUpdateMs = 0;
 
-  const auto result = HttpDownloader::downloadToFile(
-      request.url, request.filename,
-      [this, &lastRenderedPercent, &lastProgressUpdateMs](const size_t downloaded, const size_t total) {
-        downloadProgress = downloaded;
-        downloadTotal = total;
-        const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
-        const unsigned long now = millis();
-        if (percent >= 100 || lastRenderedPercent < 0 ||
-            percent >= lastRenderedPercent + DOWNLOAD_PROGRESS_STEP_PERCENT ||
-            now - lastProgressUpdateMs >= DOWNLOAD_PROGRESS_MIN_UPDATE_MS) {
-          lastRenderedPercent = percent;
-          lastProgressUpdateMs = now;
-          requestUpdate(true);
-        }
-      },
-      &cancelRequested, server.username, server.password, downloadOptions);
+  HttpDownloader::DownloadError result = HttpDownloader::HTTP_ERROR;
+  for (int hop = 0; hop < 3; ++hop) {
+    refreshUrl.clear();
+    result = HttpDownloader::downloadToFile(
+        request.url, request.filename,
+        [this, &lastRenderedPercent, &lastProgressUpdateMs](const size_t downloaded, const size_t total) {
+          downloadProgress = downloaded;
+          downloadTotal = total;
+          const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
+          const unsigned long now = millis();
+          if (percent >= 100 || lastRenderedPercent < 0 ||
+              percent >= lastRenderedPercent + DOWNLOAD_PROGRESS_STEP_PERCENT ||
+              now - lastProgressUpdateMs >= DOWNLOAD_PROGRESS_MIN_UPDATE_MS) {
+            lastRenderedPercent = percent;
+            lastProgressUpdateMs = now;
+            requestUpdate(true);
+          }
+        },
+        &cancelRequested, server.username, server.password, downloadOptions);
+    // pollCancel sets cancelRequested during the transfer.
+    // cppcheck-suppress knownConditionTrueFalse
+    if (result == HttpDownloader::OK || refreshUrl.empty() || cancelRequested || cancelDownload) break;
+    request.url = UrlUtils::resolveReference(request.url, refreshUrl);
+    LOG_INF("OPDS", "Download page moves on to %s", UrlUtils::forLog(request.url).c_str());
+    downloadProgress = downloadTotal = 0;
+    lastRenderedPercent = -1;
+  }
 
   // The downloader has closed TLS and file handles before the catalog reload.
   finishDownload(std::move(request), result, resolvedPath);
