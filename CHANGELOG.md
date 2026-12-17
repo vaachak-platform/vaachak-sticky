@@ -25,6 +25,8 @@ Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reade
 
 ### Fixed
 
+- Standard Ebooks downloads failed: Get Books now follows the site's "Your download has started" page to the book, as Vaachak OS does.
+- Landscape sleep images (such as Vaachak OS's 800x480 images) are drawn full screen instead of shrunk to fit the portrait screen.
 - Standard Ebooks showed "No entries found": its feed's EPUB links are now recognized, preferring the compatible EPUB.
 - Panchang entries and Gita quotes showed as missing on the Sticky: the files are now read in small chunks instead of one large block.
 
