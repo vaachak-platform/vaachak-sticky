@@ -28,7 +28,8 @@ inline std::string findUrl(const std::string_view html) {
     size_t pos = start + u + 4;
     while (pos < end && (html[pos] == '\'' || html[pos] == '"' || html[pos] == ' ')) ++pos;
     size_t stop = pos;
-    while (stop < end && html[stop] != '"' && html[stop] != '\'' && !std::isspace(static_cast<unsigned char>(html[stop])))
+    while (stop < end && html[stop] != '"' && html[stop] != '\'' &&
+           !std::isspace(static_cast<unsigned char>(html[stop])))
       ++stop;
     std::string url(html.substr(pos, stop - pos));
     for (size_t amp = url.find("&amp;"); amp != std::string::npos; amp = url.find("&amp;", amp + 1))
