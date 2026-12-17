@@ -236,6 +236,16 @@ void OpdsParser::appendBounded(std::string& target, const char* value, const siz
   target.append(value, len < remaining ? len : remaining);
 }
 
+namespace {
+// Higher is better: a plain .epub link, then any other EPUB, then the
+// "advanced" or kepub builds that simple readers handle poorly.
+int epubLinkRank(const char* href) {
+  if (strstr(href, "advanced") != nullptr || strstr(href, "kepub") != nullptr) return 0;
+  if (strstr(href, ".epub") != nullptr || strstr(href, "/epub/") != nullptr) return 2;
+  return 1;
+}
+}  // namespace
+
 void XMLCALL OpdsParser::startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
   auto* self = static_cast<OpdsParser*>(userData);
 
@@ -267,15 +277,17 @@ void XMLCALL OpdsParser::startElement(void* userData, const XML_Char* name, cons
       }
 
       if (self->inEntry) {
-        if (rel && type && strstr(rel, "opds-spec.org/acquisition") != nullptr &&
-            strcmp(type, "application/epub+zip") == 0) {
-          // Prefer plain EPUB links over derived formats when multiple
-          // acquisition links are present for one entry.
-          const bool isPlainEpub = strstr(href, ".epub") != nullptr || strstr(href, "/epub/") != nullptr;
-          const bool alreadyHasPlainEpub = self->currentEntry.type == OpdsEntryType::BOOK &&
-                                           (self->currentEntry.href.find(".epub") != std::string::npos ||
-                                            self->currentEntry.href.find("/epub/") != std::string::npos);
-          if (self->currentEntry.type != OpdsEntryType::BOOK || (isPlainEpub && !alreadyHasPlainEpub)) {
+        // OPDS acquisition links, or a plain Atom feed's rel="enclosure" (Standard
+        // Ebooks' free New Releases feed lists its EPUBs that way).
+        const bool isAcquisition =
+            rel && (strstr(rel, "opds-spec.org/acquisition") != nullptr || strcmp(rel, "enclosure") == 0);
+        if (isAcquisition && type && strncmp(type, "application/epub+zip", 20) == 0) {
+          // Prefer plain EPUB links over derived formats (Standard Ebooks'
+          // "advanced" EPUB, Kobo kepubs) when one entry lists several.
+          const int rank = epubLinkRank(href);
+          const int currentRank =
+              self->currentEntry.type == OpdsEntryType::BOOK ? epubLinkRank(self->currentEntry.href.c_str()) : -1;
+          if (rank > currentRank) {
             self->currentEntry.type = OpdsEntryType::BOOK;
             assignBounded(self->currentEntry.href, href, MAX_HREF_CHARS);
           }

@@ -138,7 +138,8 @@ bool isTrackedImageFolderPath(std::string_view path) {
          pathHasPrefix("/.sleep", path, true) || pathHasPrefix(path, "/sleep", true) ||
          pathHasPrefix("/sleep", path, true) || pathHasPrefix(path, "/.bootscreen", true) ||
          pathHasPrefix("/.bootscreen", path, true) || pathHasPrefix(path, "/bootscreen", true) ||
-         pathHasPrefix("/bootscreen", path, true);
+         pathHasPrefix("/bootscreen", path, true) || pathHasPrefix(path, VAACHAK_SLEEP_DIR, true) ||
+         pathHasPrefix(VAACHAK_SLEEP_DIR, path, true);
 }
 
 bool makeCachePath(const std::string& directory, const bool includePng, char* output, const size_t outputSize) {

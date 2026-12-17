@@ -69,6 +69,8 @@ class OpdsBookBrowserActivity final : public Activity {
   static constexpr size_t OPDS_BROWSER_ENTRY_CAPACITY = MAX_OPDS_FEED_ENTRIES + 2;
   // 832 bytes owned by this activity; reused each render rather than allocated on the task stack.
   std::array<std::array<char, 16>, OPDS_BROWSER_ENTRY_CAPACITY> countLabels{};
+  // Set per row after a feed loads: the book's download path already exists.
+  std::array<bool, OPDS_BROWSER_ENTRY_CAPACITY> onDevice{};
   size_t entryCount = 0;
   bool hasPrevPageRow = false;
   bool hasNextPageRow = false;
@@ -136,6 +138,11 @@ class OpdsBookBrowserActivity final : public Activity {
   bool loadPublication(OpdsEntry& book, const std::string& url);
   void openPublication(OpdsEntry& book);
   void requestDownload(const OpdsEntry& book);
+  // The SD path a download of book would be saved to; false on a bad folder.
+  bool bookPath(const OpdsEntry& book, std::string& path) const;
+  void markBooksOnDevice();
+  // Leaves Get Books for the Vaachak Library with path selected.
+  void openInLibrary(const std::string& path);
   void confirmDownload(DownloadRequest request, const std::string& destination);
   void downloadBook(DownloadRequest request, const std::string& approvedPath = "");
   void finishDownload(DownloadRequest request, HttpDownloader::DownloadError result, const std::string& resolvedPath);

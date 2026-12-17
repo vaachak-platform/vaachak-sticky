@@ -52,7 +52,18 @@ void LibraryActivity::onEnter() {
   Activity::onEnter();
   selected = mappedInput.hasTouchHardware() ? -1 : 0;
   load();
+  selectHighlight();
   requestUpdate();
+}
+
+void LibraryActivity::selectHighlight() {
+  if (highlight.empty()) return;
+  const auto it = std::find_if(entries.begin(), entries.end(), [this](const Entry& e) { return e.path == highlight; });
+  highlight.clear();
+  if (it == entries.end()) return;
+  selected = static_cast<int>(it - entries.begin());
+  const int rows = layout().rows;
+  top = std::max(0, std::min(selected - rows / 2, static_cast<int>(entries.size()) - rows));
 }
 
 LibraryActivity::Layout LibraryActivity::layout() const {
@@ -113,6 +124,7 @@ void LibraryActivity::scanDir(const std::string& dir, const int depth) {
   for (auto file = root.openNextFile(); file; file = root.openNextFile()) {
     file.getName(nameBuf, sizeof(nameBuf));
     const bool isDir = file.isDirectory();
+    const uint32_t added = isDir ? 0 : std::max(file.creationTime(), file.modificationTime());
     file.close();
     if (isDir) {
       if (!hiddenDir(nameBuf) && depth < kMaxDepth) subdirs.push_back(join(dir, nameBuf));
@@ -127,6 +139,7 @@ void LibraryActivity::scanDir(const std::string& dir, const int depth) {
     e.path = join(dir, nameBuf);
     e.title = stem(nameBuf);
     e.detail = dir;
+    e.added = added;
     e.value = home::bookKind(e.path);
     entries.push_back(std::move(e));
   }
@@ -140,8 +153,11 @@ void LibraryActivity::scanDir(const std::string& dir, const int depth) {
 void LibraryActivity::loadBooks() {
   entries.reserve(64);
   scanDir("/", 0);
-  std::sort(entries.begin(), entries.end(),
-            [](const Entry& a, const Entry& b) { return strcasecmp(a.title.c_str(), b.title.c_str()) < 0; });
+  // Newest first, so a book just copied or downloaded is at the top.
+  std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    if (a.added != b.added) return a.added > b.added;
+    return strcasecmp(a.title.c_str(), b.title.c_str()) < 0;
+  });
 }
 
 void LibraryActivity::loadFiles() {
