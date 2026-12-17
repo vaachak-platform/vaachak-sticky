@@ -106,7 +106,7 @@ inline void drawHeader(const GfxRenderer& renderer, const MappedInputManager& in
   renderer.fillRect(c.left, c.ruleY, c.width, kChromeRule, true);
 }
 
-inline Area drawChrome(GfxRenderer& renderer, const MappedInputManager& input, const char* title,
+inline Area drawChrome(const GfxRenderer& renderer, const MappedInputManager& input, const char* title,
                        const char* status = nullptr) {
   drawHeader(renderer, input, title, status);
   return contentArea(renderer, input);

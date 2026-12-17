@@ -623,12 +623,12 @@ void HomeActivity::vaachakLoop() {
     vaachakActivate(vaachakSelected);
     return;
   }
-  for (const B b : {B::Up, B::Down, B::Left, B::Right}) {
-    if (mappedInput.wasPressed(b)) {
-      vaachakSelected = vaachak::home::moveSelection(vaachakSelected, b);
-      requestUpdate();
-      return;
-    }
+  static constexpr B kMoves[] = {B::Up, B::Down, B::Left, B::Right};
+  const auto* pressed =
+      std::find_if(std::begin(kMoves), std::end(kMoves), [this](const B b) { return mappedInput.wasPressed(b); });
+  if (pressed != std::end(kMoves)) {
+    vaachakSelected = vaachak::home::moveSelection(vaachakSelected, *pressed);
+    requestUpdate();
   }
 }
 
@@ -916,12 +916,28 @@ void HomeActivity::onEnter() {
   Activity::onEnter();
 
   hasPlugins = SETTINGS.pluginsEnabled != 0;
-  if (!kVaachakHome && UITheme::hasCoverGridHome()) {
+  if (kVaachakHome) {
+    // Vaachak Home needs only the two latest books and the flags its
+    // category screens use; none of the themed Home caches.
+    hasBookmarks = BookmarkStore::hasAnyBookmarks();
+    hasClippings = ClippingStore::hasAnyClippings();
+    backPressSeen = false;
+    RECENT_BOOKS.ensureLoaded();
+    loadRecentBooks(HOME_BOOK_SWAP_RECENT_COUNT);
+    globalStats = GlobalReadingStats::load();
+    showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
+    allDevicesGlobalStats = showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
+    updateHighlightedBookContext(false);
+    loadVaachakHome();
+    requestUpdate();
+    return;
+  }
+  if (UITheme::hasCoverGridHome()) {
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "Cannot allocate cover grid UI; using standard Home");
   }
-  const bool isCarouselTheme = !kVaachakHome && static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) ==
-                                                    CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
+  const bool isCarouselTheme =
+      static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
 
   // Check if any books have bookmarks (directory scan only, no file parsing)
   hasBookmarks = BookmarkStore::hasAnyBookmarks();
@@ -1023,8 +1039,6 @@ void HomeActivity::onEnter() {
   if (isCarouselTheme && hasValidCarouselDiskCache(recentBooks, renderer, getHighlightedBookIndex())) {
     preRenderCarouselFrames();
   }
-
-  if (kVaachakHome) loadVaachakHome();
 
   requestUpdate();
 }
