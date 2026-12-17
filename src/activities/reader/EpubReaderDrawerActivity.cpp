@@ -1830,6 +1830,7 @@ void EpubReaderDrawerActivity::activateRow(const RowId row) {
     case RowId::RuledLines:
     case RowId::DictionaryFontFamily:
     case RowId::DictionaryFontSize:
+    case RowId::ReadingTheme:
     case RowId::Orientation:
     case RowId::Alignment:
     case RowId::Images:
@@ -2075,6 +2076,17 @@ void EpubReaderDrawerActivity::showEnumOptions(const RowId row) {
       raw = {0, 1, 2};
       currentRaw = draft.textDarkness;
       break;
+    case RowId::ReadingTheme:
+      title = StrId::STR_VK_READING_THEME;
+      labels = {tr(STR_VK_THEME_COMPACT), tr(STR_VK_THEME_DEFAULT), tr(STR_VK_THEME_RELAXED),
+                tr(STR_VK_THEME_SPACIOUS)};
+      raw = {0, 1, 2, 3};
+      currentRaw = readingThemeIndex(draft.screenMarginHorizontal, draft.screenMarginVertical, draft.lineHeightPercent);
+      if (currentRaw == READING_THEME_CUSTOM) {
+        labels.emplace_back(tr(STR_VK_THEME_CUSTOM));
+        raw.push_back(READING_THEME_CUSTOM);
+      }
+      break;
     case RowId::Orientation:
       title = StrId::STR_ORIENTATION;
       labels = {tr(STR_PORTRAIT), tr(STR_LANDSCAPE_CW), tr(STR_LANDSCAPE_CCW), tr(STR_ORIENTATION_INVERTED)};
@@ -2210,6 +2222,15 @@ void EpubReaderDrawerActivity::selectEnumOption(const int index) {
         fontPreviewLoading = ReaderUtils::shouldShowFontPreviewLoading(draft.sdFontFamilyName.data());
       draft.readerFontPointSize = value;
       markSettingChanged(ReaderSettingsChangeMask::Preview | ReaderSettingsChangeMask::Relayout);
+      break;
+    case RowId::ReadingTheme:
+      if (value < READING_THEME_PRESETS.size()) {
+        const auto& preset = READING_THEME_PRESETS[value];
+        draft.screenMarginHorizontal = preset.marginHorizontal;
+        draft.screenMarginVertical = preset.marginVertical;
+        draft.lineHeightPercent = preset.lineHeightPercent;
+        markSettingChanged(ReaderSettingsChangeMask::Preview | ReaderSettingsChangeMask::Relayout);
+      }
       break;
     case RowId::Orientation:
       draft.orientation = value;
@@ -3222,6 +3243,8 @@ const char* EpubReaderDrawerActivity::rowLabel(const RowId row) const {
       return tr(STR_GUIDE_READING);
     case RowId::Margins:
       return tr(STR_SCREEN_MARGIN);
+    case RowId::ReadingTheme:
+      return tr(STR_VK_READING_THEME);
     case RowId::Orientation:
       return tr(STR_ORIENTATION);
     case RowId::Alignment:
@@ -3401,6 +3424,13 @@ const char* EpubReaderDrawerActivity::rowValue(const RowId row, char* buffer, co
 #endif
     case RowId::Orientation: {
       return I18N.get(readerOrientationLabel(draft.orientation));
+    }
+    case RowId::ReadingTheme: {
+      static constexpr std::array<StrId, 5> labels = {StrId::STR_VK_THEME_COMPACT, StrId::STR_VK_THEME_DEFAULT,
+                                                      StrId::STR_VK_THEME_RELAXED, StrId::STR_VK_THEME_SPACIOUS,
+                                                      StrId::STR_VK_THEME_CUSTOM};
+      return I18N.get(
+          labels[readingThemeIndex(draft.screenMarginHorizontal, draft.screenMarginVertical, draft.lineHeightPercent)]);
     }
     case RowId::Alignment: {
       static const std::array<StrId, 5> labels = {StrId::STR_JUSTIFY, StrId::STR_DIR_LEFT, StrId::STR_CENTER,

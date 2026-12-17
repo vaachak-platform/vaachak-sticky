@@ -93,8 +93,8 @@ inline void drawHeader(const GfxRenderer& renderer, const MappedInputManager& in
     renderer.drawText(UI_12_FONT_ID, x, c.top, "<", true, EpdFontFamily::BOLD);
     x += renderer.getTextWidth(UI_12_FONT_ID, "<", EpdFontFamily::BOLD) + 12;
   }
-  const std::string fitted = renderer.truncatedText(UI_12_FONT_ID, title, c.width * 2 / 3 - (x - c.left),
-                                                    EpdFontFamily::BOLD);
+  const std::string fitted =
+      renderer.truncatedText(UI_12_FONT_ID, title, c.width * 2 / 3 - (x - c.left), EpdFontFamily::BOLD);
   renderer.drawText(UI_12_FONT_ID, x, c.top, fitted.c_str(), true, EpdFontFamily::BOLD);
   if (status) {
     const int tw = renderer.getTextWidth(UI_10_FONT_ID, status);

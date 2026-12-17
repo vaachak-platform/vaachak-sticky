@@ -157,6 +157,7 @@ enum class ReaderDrawerCatalogItem : uint8_t {
   NearbyPositionSync,
   SendNearbyBook,
   BookWordHoldAction,
+  ReadingTheme,
 };
 
 struct ReaderDrawerAvailability {
@@ -180,6 +181,32 @@ struct ReaderDrawerTabCatalog {
 
 using ReaderDrawerCatalog = std::array<ReaderDrawerTabCatalog, READER_DRAWER_TAB_COUNT>;
 
+// Vaachak OS reading themes: one tap sets the side and top/bottom margins and
+// the line height together. Index 4 means the current values match none.
+struct ReadingThemePreset {
+  uint8_t marginHorizontal;
+  uint8_t marginVertical;
+  uint8_t lineHeightPercent;
+};
+constexpr std::array<ReadingThemePreset, 4> READING_THEME_PRESETS = {{
+    {8, 5, 100},    // Compact
+    {16, 5, 120},   // Default
+    {24, 8, 140},   // Relaxed
+    {40, 12, 160},  // Spacious
+}};
+constexpr uint8_t READING_THEME_CUSTOM = READING_THEME_PRESETS.size();
+constexpr uint8_t readingThemeIndex(const uint8_t marginHorizontal, const uint8_t marginVertical,
+                                    const uint8_t lineHeightPercent) {
+  for (uint8_t i = 0; i < READING_THEME_PRESETS.size(); ++i) {
+    const auto& p = READING_THEME_PRESETS[i];
+    if (p.marginHorizontal == marginHorizontal && p.marginVertical == marginVertical &&
+        p.lineHeightPercent == lineHeightPercent) {
+      return i;
+    }
+  }
+  return READING_THEME_CUSTOM;
+}
+
 constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailability available) {
   ReaderDrawerCatalog catalog{};
   auto& font = catalog[static_cast<size_t>(ReaderDrawerTab::Font)];
@@ -199,6 +226,7 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
   font.add(ReaderDrawerCatalogItem::RuledLines);
 
   auto& layout = catalog[static_cast<size_t>(ReaderDrawerTab::Layout)];
+  layout.add(ReaderDrawerCatalogItem::ReadingTheme);
   layout.add(ReaderDrawerCatalogItem::Margins);
   layout.add(ReaderDrawerCatalogItem::Orientation);
   layout.add(ReaderDrawerCatalogItem::Alignment);

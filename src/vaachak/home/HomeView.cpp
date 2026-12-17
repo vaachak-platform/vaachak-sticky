@@ -69,8 +69,8 @@ void drawCard(const GfxRenderer& r, const Box& b, const Data& d, bool focused) {
   const int titleH = r.getLineHeight(kTitleFont);
   int y = b.y + kPadY + 3;
 
-  label(r, kMetaFont, x, y, w, metaH, d.hasBook ? tr(STR_VK_CONTINUE_READING_CAPS) : tr(STR_VK_START_READING_CAPS), false,
-        EpdFontFamily::BOLD);
+  label(r, kMetaFont, x, y, w, metaH, d.hasBook ? tr(STR_VK_CONTINUE_READING_CAPS) : tr(STR_VK_START_READING_CAPS),
+        false, EpdFontFamily::BOLD);
   y += metaH + kTextGap;
 
   if (!d.hasBook) {

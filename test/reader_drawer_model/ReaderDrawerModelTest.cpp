@@ -119,10 +119,11 @@ TEST(ReaderDrawerModel, CatalogOrderAndConditionalRowsMatchTouchDesign) {
   EXPECT_EQ(font.items[7 + extraToneRow], ReaderDrawerCatalogItem::RuledLines);
 
   const auto& layout = minimal[static_cast<size_t>(ReaderDrawerTab::Layout)];
-  EXPECT_EQ(layout.count, 9);
-  EXPECT_EQ(layout.items[0], ReaderDrawerCatalogItem::Margins);
-  EXPECT_EQ(layout.items[3], ReaderDrawerCatalogItem::Images);
-  EXPECT_EQ(layout.items[4], ReaderDrawerCatalogItem::Hyphenation);
+  EXPECT_EQ(layout.count, 10);
+  EXPECT_EQ(layout.items[0], ReaderDrawerCatalogItem::ReadingTheme);
+  EXPECT_EQ(layout.items[1], ReaderDrawerCatalogItem::Margins);
+  EXPECT_EQ(layout.items[4], ReaderDrawerCatalogItem::Images);
+  EXPECT_EQ(layout.items[5], ReaderDrawerCatalogItem::Hyphenation);
 
   const auto& minimalMore = minimal[static_cast<size_t>(ReaderDrawerTab::More)];
   EXPECT_EQ(minimalMore.count, 3);

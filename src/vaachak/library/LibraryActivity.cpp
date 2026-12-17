@@ -345,8 +345,8 @@ void LibraryActivity::render(RenderLock&&) {
   }
 
   if (count == 0) {
-    static constexpr StrId kEmpty[] = {StrId::STR_VK_EMPTY_RECENT, StrId::STR_VK_EMPTY_BOOKS,
-                                       StrId::STR_VK_EMPTY_FILES, StrId::STR_NO_BOOKMARKS};
+    static constexpr StrId kEmpty[] = {StrId::STR_VK_EMPTY_RECENT, StrId::STR_VK_EMPTY_BOOKS, StrId::STR_VK_EMPTY_FILES,
+                                       StrId::STR_NO_BOOKMARKS};
     paragraph(renderer, UI_10_FONT_ID, l.tabs.x + 10, l.listTop + 10, l.tabs.w - 20,
               I18n::getInstance().get(kEmpty[static_cast<int>(tab)]), 4);
   }

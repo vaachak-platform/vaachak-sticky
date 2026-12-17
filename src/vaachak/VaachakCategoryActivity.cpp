@@ -4,9 +4,9 @@
 #include <Logging.h>
 #include <Memory.h>
 
+#include "VaachakScreen.h"
 #include "activities/ActivityManager.h"
 #include "activities/settings/OpdsServerListActivity.h"
-#include "VaachakScreen.h"
 #include "games/MemoryActivity.h"
 #include "games/MinesweeperActivity.h"
 #include "games/SudokuActivity.h"
@@ -37,11 +37,13 @@ VaachakCategoryActivity::VaachakCategoryActivity(GfxRenderer& renderer, MappedIn
     : Activity("VaachakCategory", renderer, mappedInput), category(category) {
   switch (category) {
     case VaachakCategory::Library:
-      if (flags.hasCurrentBook) add(VaachakAction::ContinueReading, tr(STR_VK_CONTINUE_READING), tr(STR_VK_CONTINUE_SUB));
+      if (flags.hasCurrentBook)
+        add(VaachakAction::ContinueReading, tr(STR_VK_CONTINUE_READING), tr(STR_VK_CONTINUE_SUB));
       add(VaachakAction::BooksAndFiles, tr(STR_VK_BOOKS_AND_FILES), tr(STR_VK_BOOKS_AND_FILES_SUB));
       add(VaachakAction::SavedItems, tr(STR_BOOKMARKS), tr(STR_VK_BOOKMARKS_SUB));
       add(VaachakAction::LibraryView, tr(STR_VK_BOOKSHELF), tr(STR_VK_BOOKSHELF_SUB));
-      if (flags.hasReadingStats) add(VaachakAction::ReadingStats, tr(STR_VK_READING_STATS), tr(STR_VK_READING_STATS_SUB));
+      if (flags.hasReadingStats)
+        add(VaachakAction::ReadingStats, tr(STR_VK_READING_STATS), tr(STR_VK_READING_STATS_SUB));
       break;
     case VaachakCategory::GetBooks:
       add(VaachakAction::OnlineCatalogs, tr(STR_VK_ONLINE_CATALOGS), tr(STR_VK_ONLINE_CATALOGS_SUB));
@@ -174,7 +176,8 @@ void VaachakCategoryActivity::activateIndex(const int index) {
       openChild(makeUniqueNoThrow<MemoryActivity>(renderer, mappedInput));
       return;
     case VaachakAction::SavedItems:
-      openChild(makeUniqueNoThrow<vaachak::LibraryActivity>(renderer, mappedInput, vaachak::LibraryActivity::Tab::Saved));
+      openChild(
+          makeUniqueNoThrow<vaachak::LibraryActivity>(renderer, mappedInput, vaachak::LibraryActivity::Tab::Saved));
       return;
     case VaachakAction::ContinueReading:
     case VaachakAction::ReadingStats: {

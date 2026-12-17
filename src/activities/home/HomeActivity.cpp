@@ -520,8 +520,7 @@ void HomeActivity::loadVaachakHome() {
                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const today::Date date{year, month, day};
     char line[96];
-    std::snprintf(line, sizeof(line), "%s, %d %s %d", kWeek[today::weekday(date)], day, kMonth[(month - 1) % 12],
-                  year);
+    std::snprintf(line, sizeof(line), "%s, %d %s %d", kWeek[today::weekday(date)], day, kMonth[(month - 1) % 12], year);
     d.todayLine = line;
     today::Panchang p;
     if (vaachak::findPanchang(date, p) && !p.tithi.empty()) {
@@ -921,9 +920,8 @@ void HomeActivity::onEnter() {
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "Cannot allocate cover grid UI; using standard Home");
   }
-  const bool isCarouselTheme =
-      !kVaachakHome &&
-      static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) == CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
+  const bool isCarouselTheme = !kVaachakHome && static_cast<CrossPointSettings::UI_THEME>(SETTINGS.uiTheme) ==
+                                                    CrossPointSettings::UI_THEME::LYRA_CAROUSEL;
 
   // Check if any books have bookmarks (directory scan only, no file parsing)
   hasBookmarks = BookmarkStore::hasAnyBookmarks();

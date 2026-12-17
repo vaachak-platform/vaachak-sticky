@@ -1,7 +1,5 @@
 #include "CalendarActivity.h"
 
-#include "PanchangLookup.h"
-
 #include <HalStorage.h>
 #include <strings.h>
 
@@ -9,6 +7,7 @@
 #include <cstdio>
 #include <string>
 
+#include "PanchangLookup.h"
 #include "vaachak/common/SdText.h"
 
 namespace vaachak {
@@ -19,7 +18,7 @@ constexpr const char* kMonths[] = {"January", "February", "March",     "April", 
 constexpr const char* kWeekShort[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
 // Weekday names, deities and short mantras from Vaachak OS (apps/home.rs).
-constexpr const char* kMantraTitles[] = {"Sunday - Ravivar",   "Monday - Somvar",    "Tuesday - Mangalvar",
+constexpr const char* kMantraTitles[] = {"Sunday - Ravivar",    "Monday - Somvar",    "Tuesday - Mangalvar",
                                          "Wednesday - Budhvar", "Thursday - Guruvar", "Friday - Shukravar",
                                          "Saturday - Shanivar"};
 constexpr const char* kDedications[] = {"Dedicated to Surya Dev",
@@ -29,9 +28,12 @@ constexpr const char* kDedications[] = {"Dedicated to Surya Dev",
                                         "Dedicated to Lord Vishnu and Brihaspati",
                                         "Dedicated to Goddess Lakshmi and Devi",
                                         "Dedicated to Lord Shani"};
-constexpr const char* kDayMantras[] = {"Om Suryaya Namah",         "Om Namah Shivaya",
-                                       "Om Hanumate Namah",        "Om Gam Ganapataye Namah",
-                                       "Om Namo Bhagavate Vasudevaya", "Om Shreem Mahalakshmyai Namah",
+constexpr const char* kDayMantras[] = {"Om Suryaya Namah",
+                                       "Om Namah Shivaya",
+                                       "Om Hanumate Namah",
+                                       "Om Gam Ganapataye Namah",
+                                       "Om Namo Bhagavate Vasudevaya",
+                                       "Om Shreem Mahalakshmyai Namah",
                                        "Om Shanaishcharaya Namah"};
 
 // The weekday's mantra: MANTRAS.TXT on the card when it has the day, else Vaachak OS's built-in line.
@@ -303,11 +305,9 @@ void CalendarActivity::render(RenderLock&&) {
       if (y + lineH > c.bodyBottom) break;
       char line[160];
       if (pass == 0) {
-        std::snprintf(line, sizeof(line), "%s%s%s", e.title.c_str(), e.detail.empty() ? "" : " - ",
-                      e.detail.c_str());
+        std::snprintf(line, sizeof(line), "%s%s%s", e.title.c_str(), e.detail.empty() ? "" : " - ", e.detail.c_str());
       } else {
-        std::snprintf(line, sizeof(line), "%d %s  %s", e.date.day, kWeekShort[today::weekday(e.date)],
-                      e.title.c_str());
+        std::snprintf(line, sizeof(line), "%d %s  %s", e.date.day, kWeekShort[today::weekday(e.date)], e.title.c_str());
       }
       const std::string fitted = renderer.truncatedText(UI_10_FONT_ID, line, c.width);
       renderer.drawText(UI_10_FONT_ID, c.left, y, fitted.c_str(), true);
@@ -388,9 +388,7 @@ void MantraActivity::onEnter() {
   requestUpdate();
 }
 
-void MantraActivity::load() {
-  mantra = mantraForDay(weekday);
-}
+void MantraActivity::load() { mantra = mantraForDay(weekday); }
 
 void MantraActivity::loop() {
   if (backRequested(mappedInput, renderer)) {

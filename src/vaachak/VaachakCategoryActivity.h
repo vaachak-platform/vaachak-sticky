@@ -5,7 +5,6 @@
 // are handed back to Home as a MenuResult carrying the VaachakAction.
 
 #include <cstdint>
-
 #include <memory>
 
 #include "activities/Activity.h"

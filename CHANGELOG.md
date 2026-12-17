@@ -9,10 +9,20 @@ Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reade
 - Unit Converter with custom rows from `/VAACHAK/APPS/UNITS/UNITS.TXT`, and the Daily Gita Quote from `/VAACHAK/APPS/BGQUOTE/QUOTES.TXT`.
 - Games: Sudoku (saved between sessions), Minesweeper and Memory Cards.
 - Project Gutenberg and Standard Ebooks are added as online catalogs on first boot.
+- Home now uses the Vaachak OS X4 layout: header with date and battery, today's tithi, a dark continue-reading card with progress, an "Also reading" strip and a 2x3 grid of category tiles.
+- Library with Recent, Books, Files and Saved tabs.
+- Productivity: a Calendar month view with SD events, a Panchang screen and a Daily Mantra screen.
+- Reader: Reading Theme presets (Compact, Default, Relaxed, Spacious) in the reader's Layout tab.
 
 ### Changed
 
 - Device name, boot and sleep screens say Vaachak. Firmware updates come from vaachak-platform/vaachak-sticky releases.
+- Category and app screens use the Vaachak OS header, list rows and note boxes.
+- "Focus Reading" is now called "Bionic Reading", as on Vaachak OS.
+
+### Fixed
+
+- Panchang entries and Gita quotes showed as missing on the Sticky: the files are now read in small chunks instead of one large block.
 
 ### Removed
 
