@@ -1,55 +1,31 @@
-# Project Vision & Scope: CrossInk
+# Vaachak for reTerminal Sticky scope
 
-The goal of this CrossPoint fork is to provide useful enhancements while still adhering to the core principles of Crosspoint. If you have a major feature request, it should first be directed at the main project since this is a downstream project that consumes their updates.
+Vaachak for reTerminal Sticky is reader-first firmware for the Seeed reTerminal Sticky. It brings the Vaachak OS experience to the Sticky on top of the CrossInk reader. Reading comes first; everything else is small, offline-friendly and shares the `/VAACHAK` SD-card files with Vaachak OS.
 
-The content below is taken directly from Crosspoint and aligns with CrossInk's vision as well.
+## In scope
 
-## 1. Core Mission
+- **Reading:** EPUB, TXT and XTC books, typography, bookmarks, reading themes, Bionic Reading, dictionary lookup and reading statistics, as provided by CrossInk.
+- **Library:** Recent, Books, Files and Saved tabs, the Bookshelf and finished-book tracking.
+- **Get books:** free OPDS catalogs (Project Gutenberg, Standard Ebooks and catalogs the user adds) and Wi-Fi transfer.
+- **Vaachak Home and design:** the Continue reading card, category tiles and the Vaachak screen chrome, matching Vaachak OS.
+- **Today:** date, Panchang, mantra and calendar events read from `/VAACHAK/APPS` files.
+- **Small tools and games:** the Unit Converter, Daily Gita Quote, Sudoku, Minesweeper and Memory Cards. New ones should match an existing Vaachak OS app and stay offline.
+- **Sleep images** from `/VAACHAK/SLEEP`.
+- **Sticky hardware:** display, touch, tilt, battery, clock, SD card and Wi-Fi on the reTerminal Sticky.
+- **Releases:** one `firmware-sticky-v<version>.bin` per GitHub release, installed from the SD card or with Check for Updates.
 
-To provide a lightweight, high-performance firmware that maximizes the potential of the X4, prioritizing legibility and usability over "swiss-army-knife" functionality.
+## Out of scope
 
-## 2. Scope
+- **Other devices.** The Xteink X3, X4, X4 Classic, X4 Pro, BOOX Picco and EEGO A4 builds were removed in 1.0.0. Use [CrossInk](https://github.com/uxjulia/CrossInk) or [Vaachak OS](https://github.com/vaachak-platform/vaachak-os) for those.
+- **Active connectivity:** web browsers, RSS or news feeds, social feeds and background syncing that drains the battery.
+- **Media playback:** audio players and audiobooks.
+- **Complex annotation:** typed notes and handwriting.
+- **PDF rendering:** fixed-layout pages read poorly on a small e-ink screen.
 
-### In-Scope
+## Evaluating an idea
 
-*These are features that directly improve the primary purpose of the device.*
+Ask whether it improves reading, or matches something Vaachak OS already does, without taking memory, battery or attention away from reading. Prefer a change to an existing screen or SD file over a new screen, setting or dependency.
 
-* **User Experience:** E.g. User-friendly interfaces, and interactions, both inside the reader and navigating the
-  firmware. This includes things like button mapping, book loading, and book navigation like bookmarks.
-* **Document Rendering:** E.g. Support for rendering documents (primarily EPUB) and improvements to the rendering
-  engine.
-* **Format Optimization:** E.g. Efficiently parsing EPUB (CSS/Images) and other documents within the device's
-  capabilities.
-* **Typography & Legibility:** E.g. Custom font support, hyphenation engines, and adjustable line spacing.
-* **E-Ink Driver Refinement:** E.g. Reducing full-screen flashes (ghosting management) and improving general rendering.
-* **Library Management:** E.g. Simple, intuitive ways to organize and navigate a collection of books.
-* **Local Transfer:** E.g. Simple, "pull" based book loading via a basic web-server or public and widely-used standards.
-* **Language Support:** E.g. Support for multiple languages both in the reader and in the interfaces.
-* **Reference Tools:** E.g. Local dictionary lookup. Providing quick, offline definitions to enhance comprehension
-  without breaking focus.
-* **Clock Display (device dependent):**
+## Upstream
 
-| Device | Scope |
-| -- | -- |
-| X3 | The X3 uses a dedicated DS3231 RTC, which maintains accurate time across sleep cycles and can be treated as a reliable wall clock. |
-| X4 | The X4 relies on the ESP32-C3's internal RTC, which drifts significantly during deep sleep. NTP sync could correct this, with an appropriate user experience around connecting to the internet on wake or on demand. This causes some tension with the **Active Connectivity** section below, so please open a discussion about this UX if it's a feature you would find useful. |
-
-### Out-of-Scope
-
-*These items are rejected because they compromise the device's stability or mission.*
-
-* **Interactive Apps:** No Notepads, Calculators, or Games. This is a reader, not a PDA.
-* **Active Connectivity:** No RSS readers, News aggregators, or Web browsers. Background Wi-Fi tasks drain the battery and complicate the single-core CPU's execution.
-* **Media Playback:** No Audio players or Audiobooks.
-* **Complex Annotation:** No typed out notes. These features are better suited for devices with better input capabilities and more powerful chips.
-
-### In-scope — Technically Unsupported
-
-*These features align with Crosspoint's goals but are impractical on the current hardware or produce poor UX.*
-
-* **PDF Rendering:** PDFs are fixed-layout documents, so rendering them requires displaying pages as images rather than reflowable text — resulting in constant panning and zooming that makes for a poor reading experience on e-ink.
-
-## 3. Idea Evaluation
-
-While I appreciate the desire to add new and exciting features to Crosspoint Reader, Crosspoint Reader is designed to be a lightweight, reliable, and performant e-reader. Things which distract or compromise the device's core mission will not be accepted. As a guiding question, consider if your idea improve the "core reading experience" for the average user,
-and, critically, not distract from that reading experience.
+Reader and engine changes that would help every CrossInk device belong upstream in [CrossInk](https://github.com/uxjulia/CrossInk) or [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) first. This repository merges them when it updates.

@@ -1,6 +1,10 @@
-## [Vaachak Sticky] - Unreleased
+# Changelog
 
-Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reader fork) instead of HelloStickyOS.
+All notable changes to Vaachak for reTerminal Sticky. Versions follow [Semantic Versioning](https://semver.org/).
+
+## [1.0.0] - 2026-12-17
+
+The first release of Vaachak for the Seeed reTerminal Sticky, built on [CrossInk](https://github.com/uxjulia/CrossInk) instead of HelloStickyOS. See the [release notes](docs/releases/v1.0.0.md).
 
 ### Added
 
@@ -33,6 +37,12 @@ Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reade
 ### Removed
 
 - HelloStickyOS kids' features (tutor, study, voice studio, parent lock, pet, quests).
+
+---
+
+# CrossInk changelog
+
+The entries below are CrossInk's own history, up to the version this firmware is built on. See [CrossInk releases](https://github.com/uxjulia/CrossInk/releases).
 
 ## [v2.0.0] - 2026-11-24
 
@@ -761,3 +771,5 @@ Vaachak for the Seeed reTerminal Sticky, now built on CrossInk (CrossPoint Reade
 - Power-button shortcut conflicts outside the reader so reader-only actions fall back to `Confirm` while Sleep, Refresh, Screenshot, Sync Progress, and File Transfer remain real power actions.
 - Potential crash when using `Go to %` in EPUBs.
 - Potential crash when entering sleep with Page Overlay enabled if the cached EPUB page data is invalid.
+
+[1.0.0]: https://github.com/vaachak-platform/vaachak-sticky/releases/tag/v1.0.0

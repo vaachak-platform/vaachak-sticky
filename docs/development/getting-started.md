@@ -62,15 +62,13 @@ git submodule update --init --recursive
 ## Build
 
 ```sh
-pio run -e simulator -j1
-pio run -e default -j1
+pio run -e sticky-simulator -j1
+pio run -e sticky -j1
 ```
 
-Always select one environment and use `-j1`. EEGO A4 uses `eego_a4`
-for production builds and `eego_a4-debug` for development with serial logs.
-Both are included in PR build validation; stable and RC workflows publish
-`firmware-eego_a4-*.bin`. See [EEGO A4](./eego-a4-hardware.md) for flashing and
-hardware checks.
+Always select one environment and use `-j1`. `sticky` is the release firmware,
+`sticky-debug` adds serial logs and build information on the sleep screen, and
+`sticky-simulator` runs on the desktop.
 
 S3 debug builds log errors and info by default. To include verbose debug logs,
 set `s3_debug_log_level = 2` under `[crossink]` in `platformio.local.ini`.
@@ -101,15 +99,15 @@ files are validated by CRC before installation.
 ## Flash
 
 ```sh
-pio run -e default --target upload
+pio run -e sticky --target upload
 ```
 
 ## Validation
 
 ```sh
 ./bin/clang-format-fix
-pio check -e default --fail-on-defect low --fail-on-defect medium --fail-on-defect high
-pio run -e default -j1
+pio check -e sticky --fail-on-defect low --fail-on-defect medium --fail-on-defect high
+pio run -e sticky -j1
 ```
 
 ## What to read next

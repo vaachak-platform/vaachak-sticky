@@ -51,7 +51,7 @@ jobs:
 
       - name: Run cppcheck
         run: |
-          python - check -e default --fail-on-defect low --fail-on-defect medium --fail-on-defect high <<'PY'
+          python - check -e sticky --fail-on-defect low --fail-on-defect medium --fail-on-defect high <<'PY'
           from functools import cache
           from pathlib import Path
           from platformio.__main__ import main
@@ -85,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        environment: [default, x4-pro, eego_a4, eego_a4-debug]
+        environment: [sticky]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -95,11 +95,8 @@ jobs:
         with:
           cache-scope: ${{ matrix.environment }}
 
-      - name: Verify EEGO A4 build and release contracts
-        if: matrix.environment == 'eego_a4'
-        run: |
-          python3 scripts/test_eego_a4_release.py
-          python3 scripts/test_build_identity.py
+      - name: Verify build identity
+        run: python3 scripts/test_build_identity.py
 
       - name: Build ${{ matrix.environment }} firmware
         run: |

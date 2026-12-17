@@ -3,19 +3,20 @@ title: Home
 nav_order: 1
 ---
 
-# CrossInk
+# Vaachak for reTerminal Sticky
 
-Welcome to CrossInk, a personal fork of CrossPoint Reader.
+Documentation for Vaachak on the Seeed reTerminal Sticky. Start with the [user guide](../USER_GUIDE.md). The reader guides below come from [CrossInk](https://github.com/uxjulia/CrossInk), which this firmware is built on.
 
-[View on GitHub](https://github.com/uxjulia/CrossInk)
+[View on GitHub](https://github.com/vaachak-platform/vaachak-sticky)
 
 ## User Docs
 
+- [Vaachak user guide](../USER_GUIDE.md)
 - [Touch Navigation](./touch-navigation.md)
-- [User Guide](./user-guide.md)
+- [CrossInk reader guide](./user-guide.md)
 - [Installation](./installation.md)
 - [SD Card Fonts](./sd-card-fonts.md)
-- [Scalable Fonts (Sticky, X4 Classic, X4 Pro)](./scalable-fonts.md)
+- [Scalable Fonts](./scalable-fonts.md)
 - [Reader Features](./reader-features.md)
 - [Dictionary](./dictionary.md)
 - [Controls](./controls.md)
@@ -27,7 +28,6 @@ Welcome to CrossInk, a personal fork of CrossPoint Reader.
 - [Data Cache](./data-cache.md)
 - [Languages](./languages.md)
 - [Plugins](./sd-plugins.md)
-- [BOOX Picco](./picco.md)
 - [Web Server Guide](./webserver.md)
 - [Troubleshooting](./troubleshooting.md)
 
@@ -36,3 +36,4 @@ Welcome to CrossInk, a personal fork of CrossPoint Reader.
 - [Development guides](./development/README.md)
 - [Plugin Development Guide](./development/plugin-development.md)
 - [Translation reference](./translators.md)
+- [Release notes](./releases/v1.0.0.md)

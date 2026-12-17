@@ -17,7 +17,7 @@ If needed, see [Getting Started](./getting-started.md).
 ./bin/clang-format-fix
 pio check --fail-on-defect low --fail-on-defect medium --fail-on-defect high
 pio run -e simulator
-pio run -e default
+pio run -e sticky
 ```
 
 `pio run` without `-e` builds the X3/X4 and Sticky firmware targets from `platformio.ini`. Use it for a comprehensive build check, but prefer explicit environments while iterating.
@@ -27,7 +27,7 @@ pio run -e default
 Flash firmware:
 
 ```sh
-pio run -e default --target upload
+pio run -e sticky --target upload
 ```
 
 Open serial monitor:
@@ -56,7 +56,7 @@ text, key values, coordinates, or passwords are logged by this diagnostic.
 3. Start capture, replacing `PORT` with that port:
 
    ```sh
-   pio device monitor -e x4-pro --port PORT --baud 115200 --filter log2file
+   pio device monitor -e sticky --port PORT --baud 115200 --filter log2file
    ```
 
    The monitor prints the saved log path under `logs/device-monitor-*.log`.
