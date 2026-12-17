@@ -17,6 +17,7 @@
 #include "components/CoverGridHomeUi.h"
 #include "components/OptionPopup.h"
 #include "util/ButtonNavigator.h"
+#include "vaachak/home/HomeView.h"
 
 struct RecentBook;
 struct Rect;
@@ -116,6 +117,13 @@ class HomeActivity final : public Activity {
   void onSavedItemsOpen();
   // homeAction is a HomeMenuAction (private to HomeActivity.cpp).
   void onVaachakCategoryOpen(int homeAction);
+
+  // Vaachak Home (X4 layout): its text is read once on entry so render() only draws.
+  vaachak::home::Data vaachakHome;
+  int vaachakSelected = 0;
+  void loadVaachakHome();
+  void vaachakLoop();
+  void vaachakActivate(int target);
 
   int getMenuItemCount() const;
   bool storeCoverBuffer();    // Store frame buffer for cover image

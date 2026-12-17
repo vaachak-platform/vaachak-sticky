@@ -5,6 +5,7 @@
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
+#include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -41,6 +43,9 @@
 #include "components/themes/minimal/MinimalTheme.h"
 #include "fontIds.h"
 #include "vaachak/VaachakCategoryActivity.h"
+#include "vaachak/common/SdText.h"
+#include "vaachak/today/PanchangLookup.h"
+#include "vaachak/today/TodayCore.h"
 
 namespace {
 constexpr uint32_t CAROUSEL_CACHE_MAGIC = 0x43434152;  // "CCAR"
@@ -493,6 +498,140 @@ class CarouselCache {
 CarouselCache gCarouselCache;
 }  // namespace
 
+namespace {
+// Vaachak's X4-style Home replaces CrossInk's themed Home screens.
+constexpr bool kVaachakHome = true;
+
+std::string fileTitle(const std::string& path) {
+  const size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+}  // namespace
+
+void HomeActivity::loadVaachakHome() {
+  using vaachak::home::Data;
+  vaachakHome = Data{};
+  Data& d = vaachakHome;
+
+  int year = 0, month = 0, day = 0;
+  if (vaachak::localDate(year, month, day)) {
+    static constexpr const char* kWeek[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char* kMonth[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const today::Date date{year, month, day};
+    char line[96];
+    std::snprintf(line, sizeof(line), "%s, %d %s %d", kWeek[today::weekday(date)], day, kMonth[(month - 1) % 12], year);
+    d.todayLine = line;
+    today::Panchang p;
+    if (vaachak::findPanchang(date, p) && !p.tithi.empty()) {
+      d.todayLine.append(" \xC2\xB7 ").append(p.tithi);
+    }
+  } else {
+    d.todayLine = tr(STR_VK_SET_DATE_HINT);
+  }
+
+  d.battery = powerManager.getBatteryPercentage();
+
+  if (!recentBooks.empty()) {
+    const RecentBook& book = recentBooks.front();
+    d.hasBook = true;
+    d.title = book.title.empty() ? fileTitle(book.path) : book.title;
+    d.author = book.author;
+    d.meta = vaachak::home::bookKind(book.path);
+    if (FsHelpers::hasEpubExtension(book.path)) {
+      const std::string chapter = loadEpubHighlightedChapterTitle(book);
+      if (!chapter.empty()) d.meta.append(" \xC2\xB7 ").append(chapter);
+    }
+    const float progress = loadRecentBookProgress(book);
+    d.progress = progress < 0.0f ? -1 : static_cast<int>(progress + 0.5f);
+  }
+  if (recentBooks.size() > 1) {
+    const RecentBook& book = recentBooks[1];
+    d.hasAlso = true;
+    d.alsoTitle = book.title.empty() ? fileTitle(book.path) : book.title;
+    d.alsoKind = vaachak::home::bookKind(book.path);
+  }
+
+  switch (initialMenuItem) {
+    case HomeMenuItem::FILE_BROWSER:
+    case HomeMenuItem::LIBRARY:
+      vaachakSelected = 1;
+      break;
+    case HomeMenuItem::SETTINGS_MENU:
+      vaachakSelected = vaachak::home::kSelectableCount - 1;
+      break;
+    default:
+      vaachakSelected = 0;
+      break;
+  }
+}
+
+void HomeActivity::vaachakActivate(const int target) {
+  using vaachak::home::Tile;
+  if (target == 0) {
+    if (recentBooks.empty()) {
+      onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::Library));
+    } else {
+      onSelectBook(recentBooks.front().path);
+    }
+    return;
+  }
+  switch (static_cast<Tile>(target - 1)) {
+    case Tile::Library:
+      onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::Library));
+      return;
+    case Tile::GetBooks:
+      onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::GetBooks));
+      return;
+    case Tile::Productivity:
+      onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::Productivity));
+      return;
+    case Tile::Tools:
+      onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::Tools));
+      return;
+    case Tile::Games:
+      onVaachakCategoryOpen(static_cast<int>(HomeMenuAction::Games));
+      return;
+    case Tile::Settings:
+      onSettingsOpen();
+      return;
+  }
+}
+
+void HomeActivity::vaachakLoop() {
+  using B = MappedInputManager::Button;
+  int x = 0, y = 0;
+  if (mappedInput.wasScreenTapped(x, y)) {
+    const auto l = vaachak::home::layout(renderer);
+    if (l.card.contains(x, y)) {
+      vaachakActivate(0);
+      return;
+    }
+    if (l.also.contains(x, y) && recentBooks.size() > 1) {
+      onSelectBook(recentBooks[1].path);
+      return;
+    }
+    for (int i = 0; i < vaachak::home::kTileCount; ++i) {
+      if (l.tiles[i].contains(x, y)) {
+        vaachakActivate(i + 1);
+        return;
+      }
+    }
+    return;
+  }
+  if (mappedInput.wasReleased(B::Confirm)) {
+    vaachakActivate(vaachakSelected);
+    return;
+  }
+  static constexpr B kMoves[] = {B::Up, B::Down, B::Left, B::Right};
+  const auto* pressed =
+      std::find_if(std::begin(kMoves), std::end(kMoves), [this](const B b) { return mappedInput.wasPressed(b); });
+  if (pressed != std::end(kMoves)) {
+    vaachakSelected = vaachak::home::moveSelection(vaachakSelected, *pressed);
+    requestUpdate();
+  }
+}
+
 static_assert(HomeActivity::kMaxCachedBooks >= LyraCarouselMetrics::values.homeRecentBooksCount,
               "kMaxCachedBooks must cover all carousel slots");
 
@@ -777,6 +916,22 @@ void HomeActivity::onEnter() {
   Activity::onEnter();
 
   hasPlugins = SETTINGS.pluginsEnabled != 0;
+  if (kVaachakHome) {
+    // Vaachak Home needs only the two latest books and the flags its
+    // category screens use; none of the themed Home caches.
+    hasBookmarks = BookmarkStore::hasAnyBookmarks();
+    hasClippings = ClippingStore::hasAnyClippings();
+    backPressSeen = false;
+    RECENT_BOOKS.ensureLoaded();
+    loadRecentBooks(HOME_BOOK_SWAP_RECENT_COUNT);
+    globalStats = GlobalReadingStats::load();
+    showAllDevicesStats = GlobalReadingStats::hasSyncedStats();
+    allDevicesGlobalStats = showAllDevicesStats ? GlobalReadingStats::loadAggregated(globalStats) : globalStats;
+    updateHighlightedBookContext(false);
+    loadVaachakHome();
+    requestUpdate();
+    return;
+  }
   if (UITheme::hasCoverGridHome()) {
     coverGridUi = makeUniqueNoThrow<CoverGridHomeUi>(renderer);
     if (!coverGridUi) LOG_ERR("HOME", "Cannot allocate cover grid UI; using standard Home");
@@ -1361,6 +1516,11 @@ void HomeActivity::loop() {
   }
 
   if (quickActionsPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
+
+  if (kVaachakHome) {
+    vaachakLoop();
+    return;
+  }
 
   if (coverGridUi) {
     const int touched = coverGridUi->selectedAction(mappedInput);
@@ -2032,6 +2192,16 @@ bool HomeActivity::handleShortcutAction(const CrossPointSettings::SHORT_PWRBTN a
 
 void HomeActivity::render(RenderLock&&) {
   if (quickActionsPopup.processRender(renderer, mappedInput)) {
+    return;
+  }
+
+  if (kVaachakHome) {
+    renderer.clearScreen();
+    vaachak::home::draw(renderer, vaachak::home::layout(renderer), vaachakHome, vaachakSelected);
+    const auto labels = mappedInput.mapLabels("", tr(STR_OPEN), tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    renderer.displayBuffer(initialRefreshMode);
+    initialRefreshMode = HalDisplay::FAST_REFRESH;
     return;
   }
 

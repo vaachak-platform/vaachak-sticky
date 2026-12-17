@@ -5,8 +5,9 @@
 // are handed back to Home as a MenuResult carrying the VaachakAction.
 
 #include <cstdint>
+#include <memory>
 
-#include "activities/UiListActivity.h"
+#include "activities/Activity.h"
 
 enum class VaachakCategory : uint8_t { Library, GetBooks, Productivity, Tools, Games };
 
@@ -20,6 +21,9 @@ enum class VaachakAction : int {
   FileTransfer,
   MyCatalogs,
   Today,
+  Calendar,
+  Panchang,
+  Mantra,
   UnitConverter,
   GitaQuote,
   Sudoku,
@@ -29,7 +33,7 @@ enum class VaachakAction : int {
 
 const char* vaachakCategoryTitle(VaachakCategory category);
 
-class VaachakCategoryActivity final : public UiListActivity {
+class VaachakCategoryActivity final : public Activity {
  public:
   struct Flags {
     bool hasCurrentBook = false;
@@ -40,10 +44,9 @@ class VaachakCategoryActivity final : public UiListActivity {
   VaachakCategoryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, VaachakCategory category,
                           Flags flags);
 
- protected:
-  int listCount() const override { return count; }
-  void buildScreen(UiScreen& screen) override;
-  void activateIndex(int index) override;
+  void onEnter() override;
+  void loop() override;
+  void render(RenderLock&&) override;
 
  private:
   struct Row {
@@ -52,10 +55,13 @@ class VaachakCategoryActivity final : public UiListActivity {
     const char* subtitle;
   };
   static constexpr int kMaxRows = 6;
+  int selected = -1;  // -1 until a button is used on touch boards
   Row rows[kMaxRows] = {};
   int count = 0;
   VaachakCategory category;
 
   void add(VaachakAction action, const char* label, const char* subtitle = nullptr);
   void openChild(std::unique_ptr<Activity> child);
+  void activateIndex(int index);
+  int rowTop() const;
 };

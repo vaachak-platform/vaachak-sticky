@@ -15,16 +15,30 @@ constexpr char kSaveDir[] = "/.crosspoint/vaachak";
 }
 
 std::vector<std::string> readLines(const char* path, const size_t cap) {
+  // Streamed in small chunks: a whole-file read needs one contiguous block as
+  // large as the file, which internal RAM often cannot give, and then the
+  // file reads as missing. Lines are kept one by one instead.
   std::vector<std::string> lines;
-  std::string text;
-  if (!Storage.exists(path) || !Storage.readFileToString("VAACHAK", path, cap, text)) return lines;
-  size_t start = 0;
-  while (start < text.size()) {
-    size_t end = text.find('\n', start);
-    if (end == std::string::npos) end = text.size();
-    lines.emplace_back(text, start, end - start);
-    start = end + 1;
+  HalFile file;
+  if (!Storage.exists(path) || !Storage.openFileForRead("VAACHAK", path, file)) return lines;
+  char chunk[256];
+  std::string line;
+  size_t total = 0;
+  int n = 0;
+  while (total < cap && (n = file.read(chunk, sizeof(chunk))) > 0) {
+    total += static_cast<size_t>(n);
+    for (int i = 0; i < n; ++i) {
+      if (chunk[i] == '\n') {
+        lines.push_back(std::move(line));
+        line.clear();
+      } else {
+        line.push_back(chunk[i]);
+      }
+    }
   }
+  if (!line.empty()) lines.push_back(std::move(line));
+  if (total >= cap) LOG_ERR("VAACHAK", "Read only the first %u bytes of %s", static_cast<unsigned>(cap), path);
+  file.close();
   return lines;
 }
 
