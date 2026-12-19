@@ -15,6 +15,7 @@ Documentation for Vaachak on the Seeed reTerminal Sticky. Start with the [user g
 - [Touch Navigation](./touch-navigation.md)
 - [CrossInk reader guide](./user-guide.md)
 - [Installation](./installation.md)
+- [Screenshots](./screenshots.md)
 - [SD Card Fonts](./sd-card-fonts.md)
 - [Scalable Fonts](./scalable-fonts.md)
 - [Reader Features](./reader-features.md)

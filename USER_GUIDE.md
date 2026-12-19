@@ -17,6 +17,8 @@ Home shows the date and today's tithi at the top, then:
 - **Also reading**: the book you opened before that.
 - Six tiles: **Library**, **Get books**, **Productivity**, **Tools**, **Games** and **Settings**.
 
+![Vaachak home](docs/images/screenshots/home.png)
+
 ## Library
 
 - **Continue reading** opens the last book.
@@ -29,6 +31,8 @@ Home shows the date and today's tithi at the top, then:
 - **Bookshelf** shows covers, with sorting and search.
 - **Reading stats** shows time and pages read.
 
+![Library](docs/images/screenshots/library.png)
+
 ## Get books
 
 - **Online catalogs**: Project Gutenberg and Standard Ebooks are set up on first boot. Browse, search and tap a book to download it. When the download finishes, the Library opens with the new book selected.
@@ -38,6 +42,8 @@ Home shows the date and today's tithi at the top, then:
 
 For books in Indian languages, prepare an XTC file at [vaachak.org](https://vaachak.org/) and copy it to the card.
 
+![Get books](docs/images/screenshots/get-books.png)
+
 ## Productivity
 
 - **Today**: the date, the day's mantra, the Panchang entry and the next calendar events.
@@ -45,15 +51,25 @@ For books in Indian languages, prepare an XTC file at [vaachak.org](https://vaac
 - **Panchang**: today's tithi, nakshatra and note.
 - **Daily Mantra**: the weekday's mantra and its meaning.
 
+![Productivity](docs/images/screenshots/productivity.png)
+
 ## Tools
 
 - **Unit Converter**: length, weight, temperature and more, plus your own rows from `UNITS.TXT`.
 - **Daily Gita Quote**: one verse a day from `QUOTES.TXT`.
 
+![Tools](docs/images/screenshots/tools.png)
+
 ## Games
 
 - **Sudoku**: your game is saved between sessions.
 - **Minesweeper** and **Memory Cards**.
+
+![Games](docs/images/screenshots/games.png)
+
+## Taking a screenshot
+
+Press **Power + Down** together. The Sticky saves a `.bmp` in the `screenshots` folder on the SD card. To capture over USB instead, or to regenerate every picture in this guide, see [Screenshots](docs/screenshots.md).
 
 ## Settings
 
@@ -89,3 +105,4 @@ Without `MANTRAS.TXT`, the built-in mantra for each weekday is shown.
 - [Dictionary](docs/dictionary.md) and [SD-card fonts](docs/sd-card-fonts.md)
 - [Web server and Wi-Fi transfer](docs/webserver.md)
 - [Troubleshooting](docs/troubleshooting.md)
+- [Screenshots](docs/screenshots.md)

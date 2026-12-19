@@ -2,6 +2,13 @@
 
 All notable changes to Vaachak for reTerminal Sticky. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `scripts/capture_screenshots.py` regenerates the documentation screenshots from the simulator, and `scripts/capture_device_screenshot.py` saves a screenshot from a Sticky over USB. See [Screenshots](docs/screenshots.md).
+- The user guide and README now show the Home, Library, Get books, Productivity, Tools and Games screens.
+
 ## [1.0.0] - 2026-12-17
 
 The first release of Vaachak for the Seeed reTerminal Sticky, built on [CrossInk](https://github.com/uxjulia/CrossInk) instead of HelloStickyOS. See the [release notes](docs/releases/v1.0.0.md).

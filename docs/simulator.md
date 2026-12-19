@@ -55,3 +55,7 @@ The simulator uses the Sticky's screen size and touch input.
 On first open of an EPUB, an **Indexing...** popup appears while the section cache is built in `.crosspoint/`.
 
 If rendering looks stale after a code change, delete `./fs_/.crosspoint/` to clear simulator caches.
+
+## Screenshots
+
+`python3 scripts/capture_screenshots.py` runs the simulator headless, walks through the Vaachak screens and saves PNGs. See [Screenshots](screenshots.md).
