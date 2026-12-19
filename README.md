@@ -15,9 +15,11 @@ The reader is built on [CrossInk](https://github.com/uxjulia/CrossInk), a fork o
 
 **Latest release:** [Vaachak for reTerminal Sticky 1.0.0](https://github.com/vaachak-platform/vaachak-sticky/releases/tag/v1.0.0). See the [release notes](docs/releases/v1.0.0.md) and the [changelog](CHANGELOG.md).
 
-**Documentation:** [user guide](USER_GUIDE.md) · [installation](docs/installation.md) · [development](docs/development/getting-started.md) · [scope](SCOPE.md) · [changelog](CHANGELOG.md) · [credits](CREDITS.md)
+**Documentation:** [user guide](USER_GUIDE.md) · [screenshots](docs/screenshots.md) · [installation](docs/installation.md) · [development](docs/development/getting-started.md) · [scope](SCOPE.md) · [changelog](CHANGELOG.md) · [credits](CREDITS.md)
 
 ## What's in 1.0.0
+
+![Vaachak home on the reTerminal Sticky](docs/images/screenshots/home.png)
 
 | From Home | What you can do |
 | --- | --- |
@@ -67,7 +69,7 @@ pio run -e sticky --target upload    # build and flash over USB
 pio run -e sticky-simulator          # desktop simulator
 ```
 
-See [Getting started](docs/development/getting-started.md) for prerequisites and [Testing and debugging](docs/development/testing-debugging.md) for unit tests, the simulator and static analysis.
+Run `python3 scripts/capture_screenshots.py` after a simulator build to regenerate the [screenshots](docs/screenshots.md). See [Getting started](docs/development/getting-started.md) for prerequisites and [Testing and debugging](docs/development/testing-debugging.md) for unit tests, the simulator and static analysis.
 
 ## Source layout
 

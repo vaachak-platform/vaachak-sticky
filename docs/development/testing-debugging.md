@@ -16,7 +16,7 @@ If needed, see [Getting Started](./getting-started.md).
 ```sh
 ./bin/clang-format-fix
 pio check --fail-on-defect low --fail-on-defect medium --fail-on-defect high
-pio run -e simulator
+pio run -e sticky-simulator
 pio run -e sticky
 ```
 
