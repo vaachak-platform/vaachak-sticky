@@ -1,9 +1,18 @@
 name: CI (build)
 
+# Documentation-only changes (Markdown, docs/, screenshots) do not build or lint anything.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
 
 # A newer commit supersedes older PR validation; keep main pushes independent.
 concurrency:

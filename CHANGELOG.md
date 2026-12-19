@@ -4,6 +4,10 @@ All notable changes to Vaachak for reTerminal Sticky. Versions follow [Semantic 
 
 ## [Unreleased]
 
+### Changed
+
+- CI no longer runs for documentation-only changes (Markdown files, `docs/`).
+
 ### Added
 
 - `scripts/capture_screenshots.py` regenerates the documentation screenshots from the simulator, and `scripts/capture_device_screenshot.py` saves a screenshot from a Sticky over USB. See [Screenshots](docs/screenshots.md).
